@@ -139,26 +139,17 @@ getRewrite aoc rwArgs c (subE, toE) (AutoRewrite args lhs rhs) =
     guard $ subE /= subE'
     let expr' = toE subE'
         eqn = (subst su lhs, subE')
-    mapM_ (checkSubst su) exprs
+    mapM_ (checkArgValidity su) args
     c' <- case rwTerminationOpts rwArgs of
       RWTerminationCheckEnabled  -> liftIO $ refine aoc c subE subE'
       RWTerminationCheckDisabled -> return c
     return (eqn, expr', c')
   where
-    check :: Expr -> MaybeT SmtM ()
-    check e = do
-      valid <- MaybeT $ Just <$> isRWValid rwArgs e
-      guard valid
-
     freeVars = [s | RR _ (Reft (s, _)) <- args ]
-    exprs    = [(s, e) | RR _ (Reft (s, e)) <- args ]
 
-    checkSubst su (s, e) =
-      do
-        let su' = catSubst su $ mkSubst [("VV", subst su (EVar s))]
-        -- liftIO $ printf "Substitute %s in %s\n" (show su') (show e)
-        check $ subst (catSubst su su') e
-
+    checkArgValidity su (RR _ (Reft (_s, e))) = do
+      valid <- MaybeT $ Just <$> isRWValid rwArgs (subst su e)
+      guard valid
 
 subExprs :: Expr -> [SubExpr]
 subExprs e = (e,id):subExprs' e
