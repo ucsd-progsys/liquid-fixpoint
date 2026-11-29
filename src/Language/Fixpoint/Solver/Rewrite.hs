@@ -7,7 +7,7 @@
 module Language.Fixpoint.Solver.Rewrite
   ( getRewrite
   , subExprs
-  , unify
+  , matchExpr
   , ordConstraints
   , convert
   , passesTerminationCheck
@@ -134,7 +134,7 @@ getRewrite ::
   -> MaybeT SmtM ((Expr, Expr), Expr, oc)
 getRewrite aoc rwArgs c (subE, toE) (AutoRewrite args lhs rhs) =
   do
-    su <- MaybeT $ return $ unify freeVars lhs subE
+    su <- MaybeT $ return $ matchExpr freeVars lhs subE
     let subE' = subst su rhs
     guard $ subE /= subE'
     let expr' = toE subE'
@@ -245,23 +245,23 @@ unifyAll :: [Symbol] -> [Expr] -> [Expr] -> Maybe Subst
 unifyAll _ []     []               = Just (Su M.empty)
 unifyAll freeVars (template:xs) (seen:ys) =
   do
-    rs@(Su s1) <- unify freeVars template seen
+    rs@(Su s1) <- matchExpr freeVars template seen
     let xs' = map (subst rs) xs
     let ys' = map (subst rs) ys
     (Su s2) <- unifyAll (freeVars L.\\ M.keys s1) xs' ys'
     return $ Su (M.union s1 s2)
 unifyAll _ _ _ = undefined
 
--- | @unify vs template e = Just su@ yields a substitution @su@
+-- | @matchExpr vs template e = Just su@ yields a substitution @su@
 -- such that subst su template == e
 --
 -- Moreover, @su@ is constraint to only substitute variables in @vs@.
 --
 -- Yields @Nothing@ if no substitution exists.
 --
-unify :: [Symbol] -> Expr -> Expr -> Maybe Subst
-unify _ template seenExpr | template == seenExpr = Just (Su M.empty)
-unify freeVars template seenExpr = case (dropECst template, seenExpr) of
+matchExpr :: [Symbol] -> Expr -> Expr -> Maybe Subst
+matchExpr _ template seenExpr | template == seenExpr = Just (Su M.empty)
+matchExpr freeVars template seenExpr = case (dropECst template, seenExpr) of
   -- preserve seen casts if possible
   (EVar rwVar, _) | rwVar `elem` freeVars ->
     return $ Su (M.singleton rwVar seenExpr)
@@ -277,23 +277,23 @@ unify freeVars template seenExpr = case (dropECst template, seenExpr) of
     (EApp templateF templateBody, EApp seenF seenBody) ->
       unifyAll freeVars [templateF, templateBody] [seenF, seenBody]
     (ENeg rw, ENeg seen) ->
-      unify freeVars rw seen
+      matchExpr freeVars rw seen
     (EBin op rwLeft rwRight, EBin op' seenLeft seenRight) | op == op' ->
       unifyAll freeVars [rwLeft, rwRight] [seenLeft, seenRight]
     (EIte cond rwLeft rwRight, EIte seenCond seenLeft seenRight) ->
       unifyAll freeVars [cond, rwLeft, rwRight] [seenCond, seenLeft, seenRight]
     (ECst rw _, seen) ->
-      unify freeVars rw seen
+      matchExpr freeVars rw seen
     (ETApp rw _, ETApp seen _) ->
-      unify freeVars rw seen
+      matchExpr freeVars rw seen
     (ETAbs rw _, ETAbs seen _) ->
-      unify freeVars rw seen
+      matchExpr freeVars rw seen
     (PAnd rw, PAnd seen ) ->
       unifyAll freeVars rw seen
     (POr rw, POr seen ) ->
       unifyAll freeVars rw seen
     (PNot rw, PNot seen) ->
-      unify freeVars rw seen
+      matchExpr freeVars rw seen
     (PImp templateF templateBody, PImp seenF seenBody) ->
       unifyAll freeVars [templateF, templateBody] [seenF, seenBody]
     (PIff templateF templateBody, PIff seenF seenBody) ->
@@ -301,11 +301,11 @@ unify freeVars template seenExpr = case (dropECst template, seenExpr) of
     (PAtom rel templateF templateBody, PAtom rel' seenF seenBody) | rel == rel' ->
       unifyAll freeVars [templateF, templateBody] [seenF, seenBody]
     (PAll _ rw, PAll _ seen) ->
-      unify freeVars rw seen
+      matchExpr freeVars rw seen
     (PExist _ rw, PExist _ seen) ->
-      unify freeVars rw seen
+      matchExpr freeVars rw seen
     (ECoerc _ _ rw, ECoerc _ _ seen) ->
-      unify freeVars rw seen
+      matchExpr freeVars rw seen
     (ELet _ rw1 rw2, ELet _ seen1 seen2) ->
       unifyAll freeVars [rw1, rw2] [seen1, seen2]
     _ -> Nothing
