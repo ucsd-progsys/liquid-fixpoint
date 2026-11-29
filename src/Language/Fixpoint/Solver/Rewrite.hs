@@ -138,7 +138,7 @@ getRewrite aoc rwArgs c (subE, toE) (AutoRewrite args lhs rhs) =
     let subE' = subst su rhs
     guard $ subE /= subE'
     let expr' = toE subE'
-        eqn = (subst su lhs, subE')
+        eqn = (subE, subE')
     mapM_ (checkArgValidity su) args
     c' <- case rwTerminationOpts rwArgs of
       RWTerminationCheckEnabled  -> liftIO $ refine aoc c subE subE'
