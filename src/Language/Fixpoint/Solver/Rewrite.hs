@@ -119,8 +119,11 @@ passesTerminationCheck aoc rwArgs c =
 
 -- | Yields the result of rewriting an expression with an autorewrite equation.
 --
+-- The result contains the rewritten expression and the ordering constraints.
+--
 -- Yields nothing if:
 --
+--  * The expression does not match the left-hand side of the autorewrite
 --  * The result of the rewrite is identical to the original expression
 --  * Any of the arguments of the autorewrite has a refinement type which is
 --    not satisfied in the current context.
@@ -129,21 +132,19 @@ getRewrite ::
      OCAlgebra oc Expr IO
   -> RewriteArgs
   -> oc
-  -> SubExpr
+  -> Expr
   -> AutoRewrite
-  -> MaybeT SmtM ((Expr, Expr), Expr, oc)
-getRewrite aoc rwArgs c (subE, toE) (AutoRewrite args lhs rhs) =
+  -> MaybeT SmtM (Expr, oc)
+getRewrite aoc rwArgs c subE (AutoRewrite args lhs rhs) =
   do
     su <- MaybeT $ return $ matchExpr freeVars lhs subE
     let subE' = subst su rhs
     guard $ subE /= subE'
-    let expr' = toE subE'
-        eqn = (subE, subE')
     mapM_ (checkArgValidity su) args
     c' <- case rwTerminationOpts rwArgs of
       RWTerminationCheckEnabled  -> liftIO $ refine aoc c subE subE'
       RWTerminationCheckDisabled -> return c
-    return (eqn, expr', c')
+    return (subE', c')
   where
     freeVars = [s | RR _ (Reft (s, _)) <- args ]
 
@@ -151,9 +152,11 @@ getRewrite aoc rwArgs c (subE, toE) (AutoRewrite args lhs rhs) =
       valid <- MaybeT $ Just <$> isRWValid rwArgs (subst su e)
       guard valid
 
+-- | Produces all the subexpressions of an expression.
 subExprs :: Expr -> [SubExpr]
 subExprs e = (e,id):subExprs' e
 
+-- | Like 'subExprs', but does not include the expression itself.
 subExprs' :: Expr -> [SubExpr]
 subExprs' (EIte c lhs rhs)  = c''
   where
