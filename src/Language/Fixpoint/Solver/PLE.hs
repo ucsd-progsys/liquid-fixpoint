@@ -1702,14 +1702,14 @@ checkFuel f = do
 -- 4. We then look for unfoldings in each of the subexpressions. Whenever
 --    we find an unfolding, we record the scope in which it was found.
 --
---    @[v0, v1, v3] -> (f v0 v1 = v0 < v1) && (g v2 = v2 > v1)@
+--    @[v0, v1, v3] -> (f v0 v1 = v0 < v1) && (g v2 v1 = v2 > v1)@
 --
 -- 5. When PLE is finished, we create for every scope an existential
 --    quantification whose body contains all the corresponding unfoldings
 --    and the original subexpressions in the scope ('reconstructExistentials').
 --
 --    @exists v0 v1 v0.
---       (f v0 v 1 = v0 < v1) && (g v2 = v2 > v1) &&
+--       (f v0 v1 = v0 < v1) && (g v2 v1 = v2 > v1) &&
 --       (f v0 v1 || g v2 v1)@
 --
 --    This is the expression that PLE returns.
