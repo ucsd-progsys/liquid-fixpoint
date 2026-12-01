@@ -2,7 +2,32 @@
 
 ## NEXT
 
+## 0.9.6.3.8 (2026-12-01)
+
+- Avoid coercions between types with the same representation
+  [#848](https://github.com/ucsd-progsys/liquid-fixpoint/pull/864)
+- Remove unused parameter cmpFun of Language.Fixpoint.Parse.bops
+  [#850](https://github.com/ucsd-progsys/liquid-fixpoint/pull/850)
+- Support unicode syntax in operator names
+  [#853](https://github.com/ucsd-progsys/liquid-fixpoint/pull/853)
+- Add bv128/int conversions
+  [#856](https://github.com/ucsd-progsys/liquid-fixpoint/pull/856)
+- Expose `assert` mechanism to pass axioms on to SMT solver.
+  [#857](https://github.com/ucsd-progsys/liquid-fixpoint/pull/857)
+- Allow kvars with no arguments
+  [#860](https://github.com/ucsd-progsys/liquid-fixpoint/pull/860)
+- Keep unification predicative: instantiate FAbs before binding a  sort variable
+  [#861](https://github.com/ucsd-progsys/liquid-fixpoint/pull/861)
+- Sort-check qualifiers against the global environment
+  [#862](https://github.com/ucsd-progsys/liquid-fixpoint/pull/862)
+- Add lfMod/lfDiv desugaring and let frontends pick their division operators
+  [#863](https://github.com/ucsd-progsys/liquid-fixpoint/pull/863)
 - Add `--solver-path` to set the executable of the SMT solver instead of looking up its name in `PATH`
+  [#864](https://github.com/ucsd-progsys/liquid-fixpoint/pull/864)
+- Upgrade to rest-rewrite-0.5.0
+  [#865](https://github.com/ucsd-progsys/liquid-fixpoint/pull/865)
+- Rename `Language.Fixpoint.Solver.Rewrite.unify` to `matchExpr`
+  [#867](https://github.com/ucsd-progsys/liquid-fixpoint/pull/867)
 
 ## 0.9.6.3.7 (2026-06-04)
 
