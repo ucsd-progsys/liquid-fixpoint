@@ -902,10 +902,16 @@ evalREST γ ctx rp = do
   evalRESTWithCache cacheRef γ ctx [] rp
 
 evalRESTWithCache
-  :: IORef (M.HashMap Expr Bool) -> Knowledge -> ICtx -> [Expr] -> RESTParams OCType -> EvalST [Expr]
+  :: IORef (M.HashMap Expr Bool)
+  -> Knowledge
+  -> ICtx
+  -> [Expr] -- ^ Rewrites of the last expression in the path of @rp@
+            -- that have been discovered so far
+  -> RESTParams OCType
+  -> EvalST [Expr]
 evalRESTWithCache cacheRef _ ctx acc rp
-  | pathExprs <- map fst (mytracepp "EVAL1: path" $ path rp)
-  , e         <- last pathExprs
+  | pathExprs <- path rp
+  , (e, _)    <- last pathExprs
   , Just v    <- M.lookup e (icSimpl ctx)
   = do
     smtCache <- liftIO $ readIORef cacheRef
@@ -915,59 +921,70 @@ evalRESTWithCache cacheRef _ ctx acc rp
       })
     return (v : acc)
 
-evalRESTWithCache cacheRef γ ctx acc rp =
-  do
+evalRESTWithCache cacheRef γ ctx acc rp = do
     mexploredTerms <- gets explored
     ebs <- gets evExScope
-    case mexploredTerms of
-      Nothing -> return acc
-      Just exploredTerms -> do
-        se <- liftIO (shouldExploreTerm ebs exploredTerms exprs)
-        if se then do
-          possibleRWs <- liftSMT (getRWs ebs)
-          rws <- notVisitedFirst exploredTerms <$> filterM (liftIO . allowed ebs) possibleRWs
-          oldEqualities <- gets evNewEqualities
-          modify $ \st -> st { evNewEqualities = mempty }
+    case mexploredTerms of { Nothing -> return acc; Just exploredTerms -> do
+      let (exprs, _) = last (path rp)
+      se <- liftIO (shouldExploreTerm ebs exploredTerms exprs)
+      if se then do
+        possibleRWs <- getRWs ebs rp
+        rws <- notVisitedFirst exploredTerms <$>
+                 filterM (liftIO . allowedRW ebs rp) possibleRWs
+        oldEqualities <- gets evNewEqualities
+        modify $ \st -> st { evNewEqualities = mempty }
 
-          -- liftIO $ putStrLn $ (show $ length possibleRWs) ++ " rewrites allowed at path length " ++ (show $ (map snd $ path rp))
-          e' <- do
-            ec <- eval γ ctx FuncNormal exprs
-            if ec /= exprs
-              then return ec
-              else eval γ ctx RWNormal exprs
+        e' <- do
+          ec <- eval γ ctx FuncNormal exprs
+          if ec /= exprs
+            then return ec
+            else eval γ ctx RWNormal exprs
 
-          let evalIsNewExpr = e' `L.notElem` pathExprs
-          let exprsToAdd    = [e' | evalIsNewExpr]  ++ map (\(_, e, _) -> e) rws
-              acc' = exprsToAdd ++ acc
-              eqnToAdd = [ (e1, simplify γ ctx e2) | ((e1, e2), _, _) <- rws ]
+        let evalIsNewExpr = not (exprInPath e' rp)
+            exprsToAdd    = [e' | evalIsNewExpr]  ++ map (\(_, e, _) -> e) rws
+            acc' = exprsToAdd ++ acc
+            eqnToAdd = [ (e1, simplify γ ctx e2) | ((e1, e2), _, _) <- rws ]
 
-          let explored' st =
-                if isExprRewritable e' && isExprRewritable exprs
-                  then Just $ ExploredTerms.insert (Rewrite.convert exprs) (c rp)
-                                                  (S.insert (Rewrite.convert e')
-                            $ S.fromList (map (Rewrite.convert . (\(_, e, _) -> e)) possibleRWs))
-                                        (Mb.fromJust $ explored st)
-                  else Nothing
+            explored' st =
+              if isExprRewritable e' && isExprRewritable exprs then
+                Just $
+                  ExploredTerms.insert
+                    (Rewrite.convert exprs)
+                    (c rp)
+                    (S.insert (Rewrite.convert e') $
+                       S.fromList
+                         (map (Rewrite.convert . (\(_, e, _) -> e)) possibleRWs)
+                    )
+                    (Mb.fromJust $ explored st)
+              else Nothing
 
-          newEqualities <- gets evNewEqualities
-          smtCache <- liftIO $ readIORef cacheRef
-          modify $ \st -> st
-            { evNewEqualities  = foldr S.insert (S.union newEqualities oldEqualities) eqnToAdd
-            , evSMTCache = smtCache
-            , explored = explored' st
-            }
+        newEqualities <- gets evNewEqualities
+        smtCache <- liftIO $ readIORef cacheRef
+        modify $ \st -> st
+          { evNewEqualities =
+              foldr S.insert (S.union newEqualities oldEqualities) eqnToAdd
+          , evSMTCache = smtCache
+          , explored = explored' st
+          }
 
-          acc'' <- if evalIsNewExpr
-            then if e' /= exprs && any isRW (path rp)
-              then (:[]) <$> eval γ (addConst (exprs, e')) NoRW e'
-              else do
-              rp' <- rpEval newEqualities e'
+        acc'' <-
+          if evalIsNewExpr then
+            if e' /= exprs && any ((RW ==) . snd) (path rp) then
+              (:[]) <$> eval γ (addConst (exprs, e')) NoRW e'
+            else do
+              rp' <- updateRESTParamsPLE rp newEqualities e'
               evalRESTWithCache cacheRef γ (addConst (exprs, e')) acc' rp'
-            else return acc'
+          else return acc'
 
-          foldM (\r rw -> evalRESTWithCache cacheRef γ ctx r (rpRW rw)) acc'' rws
-        else
-          return acc
+        foldM
+          (\r rw ->
+            evalRESTWithCache cacheRef γ ctx r (updateRESTParamsRW rw)
+          )
+          acc''
+          rws
+      else
+        return acc
+    }
   where
     shouldExploreTerm ebs exploredTerms e | Vis.isConc e =
       case rwTerminationOpts (rwArgs ebs) of
@@ -977,9 +994,11 @@ evalRESTWithCache cacheRef γ ctx acc rp =
           ExploredTerms.shouldExplore (Rewrite.convert e) (c rp) exploredTerms
     shouldExploreTerm _ _ _ = return False
 
-    allowed _ebs (_, rwE, _) | rwE `elem` pathExprs = return False
-    allowed ebs (_, _, c)   = termCheck ebs c
-    termCheck ebs c = Rewrite.passesTerminationCheck (oc rp) (rwArgs ebs) c
+    exprInPath e rparams = any ((e ==) . fst) (path rparams)
+
+    allowedRW _ebs rparams (_, rwE, _) | exprInPath rwE rparams = return False
+    allowedRW ebs rparams (_, _, c) =
+      Rewrite.passesTerminationCheck (oc rparams) (rwArgs ebs) c
 
     notVisitedFirst exploredTerms rws =
       let
@@ -987,37 +1006,60 @@ evalRESTWithCache cacheRef γ ctx acc rp =
       in
         nv ++ v
 
-    rpEval newEqualities e' = do
-      c' <- if any isRW (path rp)
-        then foldM (\ctrs (e1, e2) -> liftIO $ refine (oc rp) ctrs e1 e2) (c rp) (S.toList newEqualities)
-        else return (c rp)
-      return $ rp{path = path rp ++ [(e', PLE)], c = c'}
+    updateRESTParamsPLE rparams newEqualities e' = do
+      c' <- if any ((RW ==) . snd) (path rparams) then
+              foldM
+                (\ctrs (e1, e2) -> liftIO $ refine (oc rparams) ctrs e1 e2)
+                (c rparams)
+                (S.toList newEqualities)
+            else
+              return (c rparams)
+      return $ rparams{path = path rparams ++ [(e', PLE)], c = c'}
 
-    isRW (_, r) = r == RW
-
-    rpRW (_, e', c') = rp{path = path rp ++ [(e', RW)], c = c' }
-
-    pathExprs       = map fst (mytracepp "EVAL2: path" $ path rp)
-    exprs           = last pathExprs
-    autorws         = getAutoRws γ (icSubcId ctx)
+    updateRESTParamsRW (_, e', c') = rp{path = path rp ++ [(e', RW)], c = c' }
 
     rwArgs ebs = RWArgs (isValid cacheRef ebs γ) $ knRWTerminationOpts γ
 
-    getRWs ebs =
+    -- | @getRWs ebs rparams@ returns the list of rewritten expressions that can be
+    -- derived from @expr@, the last expression in the path of @rparams@.
+    --
+    -- For each rewrite yields:
+    -- * A pair of the rewritten subexpression before and after the rewrite.
+    -- * The expression resulting from applying the rewrite to @expr@.
+    -- * The ordering constraints after the rewrite.
+    getRWs
+      :: ExScope
+      -> RESTParams OCType
+      -> EvalST [((Expr, Expr), Expr, OCType)]
+    getRWs ebs rparams = liftSMT $
       do
+        let (lastExpr, termOrdering) = last (path rparams)
         -- Optimization: If we got here via rewriting, then the current constraints
         -- are satisfiable; otherwise double-check that rewriting is still allowed
         ok <-
-          if isRW $ last (path rp)
-            then return True
-            else liftIO $ termCheck ebs (c rp)
-        if ok
-          then
-            do
-              let getRW e ar = Rewrite.getRewrite (oc rp) (rwArgs ebs) (c rp) e ar
-              let getRWs' s  = Mb.catMaybes <$> mapM (runMaybeT . getRW s) autorws
-              concat <$> mapM getRWs' (subExprs exprs)
-          else return []
+          if termOrdering == RW then
+            return True
+          else
+            liftIO $
+              Rewrite.passesTerminationCheck
+                (oc rparams)
+                (rwArgs ebs)
+                (c rparams)
+        if ok then do
+          let autorws = getAutoRws γ (icSubcId ctx)
+              getRW (subE, toE) autorw = do
+                (subE', c') <-
+                  Rewrite.getRewrite
+                    (oc rparams)
+                    (rwArgs ebs)
+                    (c rparams)
+                    subE
+                    autorw
+                pure  ((subE, subE'), toE subE', c')
+          let getRWs' s  = Mb.catMaybes <$> mapM (runMaybeT . getRW s) autorws
+          concat <$> mapM getRWs' (subExprs lastExpr)
+        else
+          return []
 
     addConst (e,e') = if isConstant (knDCs γ) e'
                       then ctx { icSimpl = M.insert e e' $ icSimpl ctx} else ctx
@@ -1660,14 +1702,14 @@ checkFuel f = do
 -- 4. We then look for unfoldings in each of the subexpressions. Whenever
 --    we find an unfolding, we record the scope in which it was found.
 --
---    @[v0, v1, v3] -> (f v0 v1 = v0 < v1) && (g v2 = v2 > v1)@
+--    @[v0, v1, v3] -> (f v0 v1 = v0 < v1) && (g v2 v1 = v2 > v1)@
 --
 -- 5. When PLE is finished, we create for every scope an existential
 --    quantification whose body contains all the corresponding unfoldings
 --    and the original subexpressions in the scope ('reconstructExistentials').
 --
 --    @exists v0 v1 v0.
---       (f v0 v 1 = v0 < v1) && (g v2 = v2 > v1) &&
+--       (f v0 v1 = v0 < v1) && (g v2 v1 = v2 > v1) &&
 --       (f v0 v1 || g v2 v1)@
 --
 --    This is the expression that PLE returns.
