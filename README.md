@@ -3,10 +3,8 @@ Liquid Fixpoint
 
 
 [![Hackage](https://img.shields.io/hackage/v/liquid-fixpoint.svg)](https://hackage.haskell.org/package/liquid-fixpoint) [![Hackage-Deps](https://img.shields.io/hackage-deps/v/liquid-fixpoint.svg)](http://packdeps.haskellers.com/feed?needle=liquid-fixpoint)
-[![CircleCI](https://circleci.com/gh/ucsd-progsys/liquid-fixpoint.svg?style=svg)](https://circleci.com/gh/ucsd-progsys/liquid-fixpoint)
 [![hlint](https://github.com/ucsd-progsys/liquid-fixpoint/actions/workflows/hlint.yml/badge.svg)](https://github.com/ucsd-progsys/liquid-fixpoint/actions/workflows/hlint.yml)
 [![cabal](https://github.com/ucsd-progsys/liquid-fixpoint/actions/workflows/cabal.yml/badge.svg)](https://github.com/ucsd-progsys/liquid-fixpoint/actions/workflows/cabal.yml)
-[![stack](https://github.com/ucsd-progsys/liquid-fixpoint/actions/workflows/stack.yml/badge.svg)](https://github.com/ucsd-progsys/liquid-fixpoint/actions/workflows/stack.yml)
 
 
 This package implements a Horn-Clause/Logical Implication constraint solver used
@@ -41,19 +39,19 @@ How To Build and Install
 ```
 $ git clone https://github.com/ucsd-progsys/liquid-fixpoint.git
 $ cd liquid-fixpoint
-$ stack install # alternatively, use `cabal install`.
+$ cabal build liquid-fixpoint
 ```
 
 Test with
 
 ```
-$ stack test
+$ cabal test all
 ```
 
 Run with
 
 ```
-$ stack exec fixpoint -- tests/pos/adt.fq
+$ cabal exec -- fixpoint tests/pos/adt.fq
 ```
 
 Using SMTLIB-based SMT Solvers
@@ -169,7 +167,7 @@ $ more tests/horn/pos/test01.smt2 | fixpoint -q --stdin
 Use `--json` to get the output as a JSON object (rendered to `stdout`)
 
 ```
-$ more tests/horn/pos/abs02-re.smt2 | stack exec -- fixpoint -q --json --stdin
+$ more tests/horn/pos/abs02-re.smt2 | cabal exec -- fixpoint -q --json --stdin
 {"contents":{"numIter":3,"numCstr":3,"numChck":3,"numBrkt":3,"numVald":3},"tag":"Safe"}
 ```
 
