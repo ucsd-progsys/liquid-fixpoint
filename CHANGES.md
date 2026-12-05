@@ -2,6 +2,11 @@
 
 ## NEXT
 
+## 0.9.6.3.5.1 (unreleased)
+
+- Upgrade to rest-rewrite-0.5.0
+  [#865](https://github.com/ucsd-progsys/liquid-fixpoint/pull/865)
+
 ## 0.9.6.3.5 (2026-01-14)
 
 - Implement `--sortedsolution` to keep elaborated sorts in fqout/solution [#821](https:://github.com/ucsd-progsys/liquid-fixpoint/pull/821)
