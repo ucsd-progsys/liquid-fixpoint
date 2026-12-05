@@ -2,7 +2,8 @@
 
 module ParserTests (tests) where
 
-import Language.Fixpoint.Types (showpp, showFix)
+import Language.Fixpoint.Types (Sort(..), showpp, showFix, toHornSMT)
+import qualified Language.Fixpoint.Horn.Parse as Horn
 import Language.Fixpoint.Parse
 import Test.Tasty
 import Test.Tasty.HUnit
@@ -59,6 +60,11 @@ testSortP =
 
     , testCase "(FAbs)" $
         show (doParse' sortP "test" "((func(1, [int; @(0)])))") @?= "FAbs 0 (FFunc FInt (FVar 0))"
+
+    , testCase "an abstraction in an arrow result keeps its scope" $ do
+        let t = FFunc (FVar 0) (FAbs 0 (FVar 0))
+        doParse' sortP "test" (showFix t) @?= t
+        doParse' Horn.sortP "test" (show (toHornSMT t)) @?= t
 
     , testCase "FApp FInt" $
         show (doParse' sortP "test" "[int]") @?=

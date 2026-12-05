@@ -65,6 +65,7 @@ module Language.Fixpoint.Types.Sorts (
   , mkFFunc
   , bkFFunc
   , bkAbs
+  , bkAbsFun
   , mkPoly
   , sortSymbols
   , substSort
@@ -510,6 +511,15 @@ bkAbs :: Sort -> ([Int], Sort)
 bkAbs (FAbs i t) = (i:is, t') where (is, t') = bkAbs t
 bkAbs t          = ([], t)
 
+-- (leading binders, input sorts, output sort)
+bkAbsFun :: Sort -> ([Int], [Sort], Sort)
+bkAbsFun t = (vs, ss, r)
+  where
+    (vs, body) = bkAbs t
+    (ss, r) = arrows body
+    arrows (FFunc a b) = (a:as, res) where (as, res) = arrows b
+    arrows s           = ([], s)
+
 bkFun :: Sort -> Maybe [Sort]
 bkFun z@(FFunc _ _)  = Just (go z)
   where
@@ -555,12 +565,9 @@ toFixSort t@(FApp _ _) = toFixFApp (unFApp t)
 toFixSort (FNatNum x)  = toFix x
 
 toFixAbsApp :: Sort -> Doc
-toFixAbsApp (functionSort -> Just (vs, ss, s)) =
-  text "func" <-> parens (toFix n <+> text "," <+> toFix ts)
+toFixAbsApp t = text "func" <-> parens (toFix (length vs) <+> text "," <+> toFix (ss ++ [s]))
   where
-    n                = length vs
-    ts               = ss ++ [s]
-toFixAbsApp _ = error "Unexpected nothing function sort"
+    (vs, ss, s) = bkAbsFun t
 
 toFixFApp            :: ListNE Sort -> Doc
 toFixFApp [t]        = toFixSort t
