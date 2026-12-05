@@ -55,7 +55,7 @@
 - Add support for fractional literals [#822](https://github.com/ucsd-progsys/liquid-fixpoint/pull/822) [#824](https://github.com/ucsd-progsys/liquid-fixpoint/pull/824)
 - Generalize expressions and substitutions over binding types [#763](https://github.com/ucsd-progsys/liquid-fixpoint/pull/763)
 
-## 0.9.6.3.5.1 (unreleased)
+## 0.9.6.3.5.1 (2026-12-05)
 
 - Upgrade to rest-rewrite-0.5.0
   [#865](https://github.com/ucsd-progsys/liquid-fixpoint/pull/865)
