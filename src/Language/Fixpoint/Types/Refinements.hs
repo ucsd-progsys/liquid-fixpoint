@@ -449,6 +449,7 @@ exprSymbolsSet = go
     go (ELet x e1 e2)     = HashSet.union (go e1) (HashSet.delete x $ go e2)
     go (EIte p e1 e2)     = gos [p, e1, e2]
     go (ECst e _)         = go e
+    go (ETApp e _)        = go e
     go (PAnd ps)          = gos ps
     go (POr ps)           = gos ps
     go (PNot p)           = go p

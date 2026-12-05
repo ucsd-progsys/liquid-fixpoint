@@ -3,6 +3,7 @@
 module SubstitutionTests (tests) where
 
 import Data.List (elemIndex)
+import qualified Data.HashSet as S
 import Language.Fixpoint.Types
 import Test.Tasty
 import Test.Tasty.HUnit
@@ -42,6 +43,10 @@ tests = testGroup "Substitution"
       forAll (sortTree 4) $ \t -> forAll (sortTree 3) $ \a -> forAll (sortTree 3) $ \b ->
         let image x = if x == "a" then a else b
         in scoped (Leaf . FObj) [] (substSort image t) === scoped (scoped (Leaf . FObj) [] . image) [] t
+  , testCase "type application exposes its term and leaves its sort alone" $ do
+      let body = ETApp (EVar "x") (FObj "x") :: Expr
+      syms body @?= S.singleton "x"
+      subst1 body ("x", EVar "actual") @?= ETApp (EVar "actual") (FObj "x")
   ]
 
 data Scoped = Leaf Sort | Bound Int | Abs Scoped | Fun Scoped Scoped | App Scoped Scoped
