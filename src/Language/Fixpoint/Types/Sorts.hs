@@ -102,6 +102,7 @@ import           Data.Aeson
 import           Data.Bifunctor (first)
 
 import           Data.Hashable
+import qualified Data.IntSet               as IS
 import           Data.HashSet (HashSet)
 import qualified Data.HashSet as HashSet
 #if !MIN_VERSION_base(4,20,0)
@@ -337,13 +338,34 @@ sortSymbols = \case
   FApp t0 t1 -> HashSet.union (sortSymbols t0) (sortSymbols t1)
   _ -> HashSet.empty
 
+freeSortIndices :: Sort -> IS.IntSet
+freeSortIndices = \case
+  FVar i    -> IS.singleton i
+  FAbs i t  -> IS.delete i (freeSortIndices t)
+  FFunc a b -> freeSortIndices a <> freeSortIndices b
+  FApp a b  -> freeSortIndices a <> freeSortIndices b
+  _         -> IS.empty
+
 substSort :: (Symbol -> Sort) -> Sort -> Sort
-substSort f = \case
-  FObj s -> f s
-  FFunc t0 t1 -> FFunc (substSort f t0) (substSort f t1)
-  FApp t0 t1 -> FApp (substSort f t0) (substSort f t1)
-  FAbs i t -> FAbs i (substSort f t)
-  t -> t
+substSort f t
+  | all (\x -> f x == FObj x) names = t
+  | otherwise = go scope M.empty t
+  where
+    names = sortSymbols t
+    scope = freeSortIndices t <> foldMap (freeSortIndices . f) names
+
+    go s su (FFunc a b) = FFunc (go s su a) (go s su b)
+    go s su (FApp a b)  = FApp (go s su a) (go s su b)
+    go s su (FAbs i b)  =
+      let (s', i') = freshInScope i s
+      in FAbs i' (go s' (M.insert i i' su) b)
+    go _ su (FVar i)    = FVar (M.lookupDefault i i su)
+    go _ _  (FObj x)    = f x
+    go _ _  a           = a
+
+    freshInScope i s = case L.find (`IS.notMember` s) (i : [0..]) of
+      Just j  -> (IS.insert j s, j)
+      Nothing -> error "substSort: exhausted sort variable indices"
 
 -- | @matchSortsTyVars tvs wfSort useSiteSort@ structurally matches two sorts and
 -- extracts a mapping from type variable symbols (in @tvs@) to their
@@ -638,11 +660,7 @@ mkSortSubst = M.fromList
 ------------------------------------------------------------------------
 sortSubst                 :: SortSubst -> Sort -> Sort
 ------------------------------------------------------------------------
-sortSubst θ t@(FObj x)    = fromMaybe t (M.lookup x θ)
-sortSubst θ (FFunc t1 t2) = FFunc (sortSubst θ t1) (sortSubst θ t2)
-sortSubst θ (FApp t1 t2)  = FApp  (sortSubst θ t1) (sortSubst θ t2)
-sortSubst θ (FAbs i t)    = FAbs i (sortSubst θ t)
-sortSubst _  t            = t
+sortSubst θ = substSort (\x -> M.lookupDefault (FObj x) x θ)
 
 -- instance (S.Store a) => S.Store (TCEmb a)
 instance S.Store TCArgs
