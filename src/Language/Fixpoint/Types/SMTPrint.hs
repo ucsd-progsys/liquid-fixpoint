@@ -82,8 +82,9 @@ toHornSort t@(F.FApp _ _) = toHornFApp (F.unFApp t)
 toHornSort (F.FNatNum x)  = P.integer x
 
 toHornAbsApp :: F.Sort -> P.Doc
-toHornAbsApp (F.functionSort -> Just (vs, ss, s)) = P.parens ("func" P.<+> P.int (length vs) P.<+> toHornSMT ss P.<+> toHornSMT s )
-toHornAbsApp _                                    = error "Unexpected nothing function sort"
+toHornAbsApp t = P.parens ("func" P.<+> P.int (length vs) P.<+> toHornSMT ss P.<+> toHornSMT s)
+  where
+    (vs, ss, s) = F.bkAbsFun t
 
 toHornFApp     :: [F.Sort] -> P.Doc
 toHornFApp [t] = toHornSMT t

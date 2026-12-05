@@ -546,10 +546,7 @@ applyCoSub coSub
     fE (PExist xts p) = PExist (map (fmap txS) xts) (fE p)
     fE (PAll xts p) = PAll (map (fmap txS) xts) (fE p)
     fE e              = e
-    txS               = mapSortOnlyOnce fS
-    fS (FObj a)       = {- FObj -} txV a
-    fS t              = t
-    txV a             = M.lookupDefault (FObj a) a coSub
+    txS               = sortSubst coSub
 
 
 type CoSubV = M.HashMap Sort Sort
@@ -567,11 +564,7 @@ applyCoSubV coSub = mapExprOnExpr fE
     fS t              = M.lookupDefault t t coSub
 
 applyCoercion :: Symbol -> Sort -> Sort -> Sort
-applyCoercion a t = mapSortOnlyOnce f
-  where
-    f (FObj b)
-      | a == b    = t
-    f s           = s
+applyCoercion a t = substSort (\b -> if a == b then t else FObj b)
 
 ---------------------------------------------------------------------------------
 -- | Visitors over @Sort@

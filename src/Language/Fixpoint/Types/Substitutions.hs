@@ -235,6 +235,7 @@ rapierSubstExpr = go
         EBin op e1 e2 -> EBin op (go s su e1) (go s su e2)
         EIte p e1 e2 -> EIte (go s su p) (go s su e1) (go s su e2)
         ECst e so -> ECst (go s su e) so
+        ETApp e so -> ETApp (go s su e) so
         EVar x
           | S.member x s -> appSubst su x
           | otherwise -> error "rapierSubstExpr: variable not in scope set"
