@@ -52,6 +52,8 @@ tests = testGroup "Substitution"
 data Scoped = Leaf Sort | Bound Int | Abs Scoped | Fun Scoped Scoped | App Scoped Scoped
   deriving (Eq, Show)
 
+-- | @scoped f env s@ constructs a scoped tree of a @s@ replacing every
+-- occurrence of `FObj x` with `f x`.
 scoped :: (Symbol -> Scoped) -> [Int] -> Sort -> Scoped
 scoped obj env (FAbs i t)  = Abs (scoped obj (i:env) t)
 scoped obj env (FFunc a b) = Fun (scoped obj env a) (scoped obj env b)
