@@ -1,0 +1,26 @@
+// Only one ordinary string literal is interned. Typed literals let the
+// solver check these inequalities without assuming the operands are distinct.
+constraint:
+  env []
+  lhs {v : Str | v = "\\u{61}" }
+  rhs {v : Str | v != lit "a" Str }
+  id 1 tag []
+
+constraint:
+  env []
+  lhs {v : Str | v = lit "\\u0061" Str }
+  rhs {v : Str | v != lit "a" Str }
+  id 2 tag []
+
+// Both source strings have six characters and differ from each other.
+constraint:
+  env []
+  lhs {v : Str | v = "\\u{61}" }
+  rhs {v : Str | v != lit "\\u0061" Str }
+  id 3 tag []
+
+constraint:
+  env []
+  lhs {v : Str | v = lit "\\" Str }
+  rhs {v : Str | v != lit "\\u{5c}" Str }
+  id 4 tag []

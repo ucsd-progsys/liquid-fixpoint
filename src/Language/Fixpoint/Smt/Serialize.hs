@@ -15,7 +15,8 @@
 module Language.Fixpoint.Smt.Serialize (smt2SortMono) where
 
 import           Control.Monad.State
-import           Data.ByteString.Builder (Builder)
+import           Data.ByteString.Builder (Builder, char7, wordHex)
+import           Data.Char (ord)
 import           Language.Fixpoint.SortCheck
 import           Language.Fixpoint.Types
 import qualified Language.Fixpoint.Types.Visitor as Vis
@@ -27,6 +28,8 @@ import           Language.Fixpoint.Misc (sortNub, errorstar)
 import           Language.Fixpoint.Utils.Builder as Builder
 import qualified Data.Text as T
 import Data.Text (Text)
+import Text.PrettyPrint.HughesPJ.Compat (text)
+import Text.Printf (printf)
 -- import Debug.Trace (trace)
 
 instance SMTLIB2 (Symbol, Sort) where
@@ -130,22 +133,38 @@ instance SMTLIB2 SymConst where
   smt2 c@(SL t) = do
     seStr <- gets seString
     if seStr
-      then pure $ quotes $ fromText $ smtEscape t  -- emit "hello" not lit$36$hello
+      then pure $ quotes $ smtEscape t  -- emit "hello" not lit$36$hello
       else smt2 (symbol c)
 
 -- | Per https://smt-lib.org/theories-UnicodeStrings.shtml
 -- "SMT-LIB 2.6 has one escape sequence of its own for string literals. Two
 --  double quotes ("") are used to represent the double-quote character within
 --  a string literal"
-
-smtEscape :: Text -> Text
-smtEscape = T.replace "\"" "\"\""
+--
+-- The Unicode Strings theory also defines Unicode escapes for code points up
+-- to U+2FFFF. We use them for characters outside printable ASCII and for
+-- every literal backslash.
+--
+-- > Input     SMT-LIB string literal
+-- > λ         "\u{3bb}"
+-- > \         "\u{5c}"
+-- > \u{61}    "\u{5c}u{61}"
+smtEscape :: Text -> Builder
+smtEscape = T.foldr ((<>) . encode) mempty
+  where
+    encode '"' = "\"\""
+    encode '\\' = "\\u{5c}"
+    encode c
+      | ' ' <= c && c <= '~' = char7 c
+      | c <= '\x2ffff' = "\\u{" <> wordHex (fromIntegral (ord c)) <> "}"
+      | otherwise = die $ err dummySpan $ text $
+          printf "SMT-LIB strings cannot represent U+%X (maximum U+2FFFF)" (ord c)
 
 instance SMTLIB2 Constant where
   smt2 (I n)   = pure $ bShow n
   smt2 (R d)   = pure $ bFloat d
   smt2 (L t s)
-    | isString s = pure $ quotes $ fromText t
+    | isString s = pure $ quotes $ smtEscape t
     | otherwise  = pure $ fromText t
 
 instance SMTLIB2 Bop where
