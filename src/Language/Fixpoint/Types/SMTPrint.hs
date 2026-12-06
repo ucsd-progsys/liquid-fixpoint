@@ -2,7 +2,6 @@
 {-# LANGUAGE FlexibleContexts   #-}
 {-# LANGUAGE FlexibleInstances  #-}
 {-# LANGUAGE OverloadedStrings  #-}
-{-# LANGUAGE ViewPatterns #-}
 
 module Language.Fixpoint.Types.SMTPrint where
 
