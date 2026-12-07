@@ -1,0 +1,17 @@
+constraint:
+  env []
+  lhs {v : Str | v = "\\u{61}" }
+  rhs {v : Str | strLen v = 6 }
+  id 1 tag []
+
+constraint:
+  env []
+  lhs {v : Str | v = lit "\\u0061" Str }
+  rhs {v : Str | strLen v = 6 }
+  id 2 tag []
+
+constraint:
+  env []
+  lhs {v : Str | v = "\\n\n\"λ\x2ffff" }
+  rhs {v : Str | strLen v = 6 }
+  id 3 tag []

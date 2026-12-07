@@ -1,0 +1,6 @@
+// A literal backslash followed by u{61} must not verify as the letter a.
+constraint:
+  env []
+  lhs {v : Str | v = "\\u{61}" }
+  rhs {v : Str | v = "a" }
+  id 1 tag []

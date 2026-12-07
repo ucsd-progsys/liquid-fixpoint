@@ -1,0 +1,12 @@
+constraint:
+  env []
+  lhs {v : Str | v = "λ" }
+  rhs {v : Str | strLen v = 1 }
+  id 1 tag []
+
+// U+1F600 is one character and must retain its high digit.
+constraint:
+  env []
+  lhs {v : Str | v = lit "😀" Str }
+  rhs {v : Str | strLen v = 1 && v != lit "\xf600" Str }
+  id 2 tag []
