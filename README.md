@@ -35,25 +35,28 @@ In addition to the .cabal dependencies you require an SMTLIB2 compatible solver 
 If on Windows, please make sure to place the binary and any associated DLLs somewhere
 in your path.
 
-How To Build and Install
-------------------------
+Building and installing
+-----------------------
 
 ```
 $ git clone https://github.com/ucsd-progsys/liquid-fixpoint.git
 $ cd liquid-fixpoint
-$ stack install # alternatively, use `cabal install`.
-```
 
-Test with
+# building, testing, running and installing with cabal
 
-```
+$ cabal build liquid-fixpoint
+$ cabal test all
+$ cabal exec -- fixpoint tests/pos/adt.fq
+$ cabal install liquid-fixpoint
+$ fixpoint tests/pos/adt.fq
+
+# with stack
+
+$ stack build
 $ stack test
-```
-
-Run with
-
-```
 $ stack exec fixpoint -- tests/pos/adt.fq
+$ stack install
+$ fixpoint tests/pos/adt.fq
 ```
 
 Using SMTLIB-based SMT Solvers
@@ -169,7 +172,7 @@ $ more tests/horn/pos/test01.smt2 | fixpoint -q --stdin
 Use `--json` to get the output as a JSON object (rendered to `stdout`)
 
 ```
-$ more tests/horn/pos/abs02-re.smt2 | stack exec -- fixpoint -q --json --stdin
+$ more tests/horn/pos/abs02-re.smt2 | fixpoint -q --json --stdin
 {"contents":{"numIter":3,"numCstr":3,"numChck":3,"numBrkt":3,"numVald":3},"tag":"Safe"}
 ```
 
