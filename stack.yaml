@@ -1,5 +1,9 @@
+# As of last poll, a few users of liquid-fixpoint rely on stack for building and
+# installing:
+#
+# https://liquidhaskell.zulipchat.com/#narrow/channel/592920-general/topic/Removing.20stack.20configuration.20from.20liquid-fixpoint/near/645057062
 
-resolver: nightly-2025-03-20
+resolver: nightly-2026-12-10
 
 flags:
   liquid-fixpoint:
@@ -13,12 +17,7 @@ packages:
 - '.'
 
 extra-deps:
-- rest-rewrite-0.5.0
-- smtlib-backends-0.4
-- smtlib-backends-process-0.3@rev:5
 - smtlib-backends-z3-0.3.1
-  # Needed when overriding the resolver in CI
-- tasty-1.5.3
 
 nix:
   packages: [z3, cvc5]

@@ -12,17 +12,19 @@ on:
 # glibc-2.31.  SEE: https://github.com/Z3Prover/z3/releases
 jobs:
   build:
-    name: ghc-${{ matrix.ghc }} z3-${{ matrix.z3 }}
+    name: ghc-${{ matrix.ghc }} z3-${{ matrix.z3 }}${{ matrix.ple-interpreter && ' interpreter' || '' }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
         cabal: ["3.12.1.0"]
-        ghc:
-          - "9.12.2"
-          - "9.10.1"
-          - "9.8.2"
-        z3:
-          - "4.10.2"
+        z3: ["4.10.2"]
+        ghc: ["9.12.2", "9.10.1", "9.8.2"]
+        ple-interpreter: [false]
+        include:
+          - ghc: "9.12.2"
+            cabal: "3.12.1.0"
+            z3: "4.10.2"
+            ple-interpreter: true
 
     steps:
       - uses: actions/checkout@v4
@@ -69,7 +71,15 @@ jobs:
         run: cabal build all --enable-tests
 
       - name: Test
-        run: cabal test all --test-show-details=direct --test-option="--color=always"
+        env:
+          INTERPRETER: ${{ matrix.ple-interpreter }}
+        run: |
+          if [ "$INTERPRETER" = "true" ]; then
+              cabal test liquid-fixpoint:test:test --test-show-details=direct --test-options="--color=always --fixpoint-opts --interpreter"
+          else
+              cabal test all --test-show-details=direct --test-options="--color=always"
+          fi
+
       - name: Upload bfq artifacts
         if: failure()
         uses: actions/upload-artifact@v4
