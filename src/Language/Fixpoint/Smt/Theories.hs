@@ -297,6 +297,7 @@ arithPreamble :: Config -> [Preamble]
 arithPreamble cfg = (SAll,) <$>
  [ uifDef cfg (symbolText mulFuncName) "*"
  , uifDef cfg (symbolText divFuncName) "div"
+ , uifDef cfg (symbolText modFuncName) "mod"
  ]
 
 stringPreamble :: Config -> [Preamble]
@@ -437,9 +438,12 @@ interpSymbols :: SMTSolver -> [(Symbol, TheorySymbol)]
 --------------------------------------------------------------------------------
 interpSymbols cfg =
   [
+    interpSym "lfDiv"  (symbolText divFuncName) (FFunc intSort $ FFunc intSort intSort)
+  , interpSym "lfMod"  (symbolText modFuncName) (FFunc intSort $ FFunc intSort intSort)
+
     -- maps
 
-    interpSym mapDef   mapDef  mapDefSort
+  , interpSym mapDef   mapDef  mapDefSort
   , interpSym mapSel   mapSel  mapSelSort
   , interpSym mapSto   mapSto  mapStoSort
 
