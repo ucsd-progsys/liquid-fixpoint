@@ -1280,7 +1280,16 @@ checkOp :: Env -> Expr -> Bop -> Expr -> CheckM Sort
 checkOp f e1 o e2
   = do t1 <- checkExpr f e1
        t2 <- checkExpr f e2
-       checkOpTy f (EBin o e1 e2) t1 t2
+       s  <- checkOpTy f (EBin o e1 e2) t1 t2
+       -- real operators (/., *.) must not be applied to integers
+       when (o `elem` [RDiv, RTimes] && s == FInt) $
+         throwErrorAt $
+           printf
+             "Operands have non-real type %s and %s in %s"
+             (showpp t1)
+             (showpp t2)
+             (showpp (EBin o e1 e2))
+       return s
 
 
 checkOpTy :: Env -> Expr -> Sort -> Sort -> CheckM Sort
