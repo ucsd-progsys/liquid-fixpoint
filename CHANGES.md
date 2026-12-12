@@ -2,6 +2,8 @@
 
 ## NEXT
 
+- Run cvc5 with `--term-db-mode=relevant`, its default before cvc5 1.3.4
+
 ## 0.9.6.3.8 (2026-12-01)
 
 - Avoid coercions between types with the same representation
