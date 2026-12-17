@@ -1,0 +1,69 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module LemmaTests (tests) where
+
+import Language.Fixpoint.Solver.Lemmas
+import Language.Fixpoint.Types
+import Test.Tasty
+import Test.Tasty.HUnit
+
+x, y, z :: Expr
+x = EVar "x"
+y = EVar "y"
+z = EVar "z"
+
+f :: Expr -> Expr
+f = EApp (EVar "f")
+
+p :: Expr -> Expr
+p = EApp (EVar "p")
+
+vs :: [(Symbol, Sort)]
+vs = [("x", intSort), ("y", intSort)]
+
+parse :: Expr -> Maybe [Lemma]
+parse = either (const Nothing) Just . lemmaFromExpr vs
+
+comp :: LemmaLoc -> [BodyStep] -> Side -> Expr -> Component
+comp l st s = Component (ComponentPath l st s)
+
+concls :: Maybe [Lemma] -> Maybe [Atom]
+concls = fmap (map lemConcl)
+
+tests :: TestTree
+tests = testGroup "Lemmas"
+  [ testCase "plain equality has no hypotheses" $
+      parse (EEq (f x) y) @?=
+        Just [Lemma vs [] (AEq EqEq (comp InConcl [] LeftSide (f x)) (comp InConcl [] RightSide y))]
+  , testCase "iff is an equality" $
+      concls (parse (PIff (p x) (p y))) @?=
+        Just [AEq EqIff (comp InConcl [] LeftSide (p x)) (comp InConcl [] RightSide (p y))]
+  , testCase "right-nested implications and conjunctive hypotheses are flattened" $
+      parse (PImp (PAnd [p x, p y]) (PImp (EEq (f x) (f y)) (p z))) @?=
+        Just [Lemma vs
+               [ BAtom (AComp (comp (InHyp 0) [] Whole (p x)))
+               , BAtom (AComp (comp (InHyp 1) [] Whole (p y)))
+               , BAtom (AEq EqEq (comp (InHyp 2) [] LeftSide (f x)) (comp (InHyp 2) [] RightSide (f y)))
+               ]
+               (AComp (comp InConcl [] Whole (p z)))]
+  , testCase "left-nested implications are preserved" $
+      parse (PImp (PImp (p x) (p y)) (p z)) @?=
+        Just [Lemma vs
+               [BImp (BAtom (AComp (comp (InHyp 0) [Ante] Whole (p x))))
+                     (BAtom (AComp (comp (InHyp 0) [Cons] Whole (p y))))]
+               (AComp (comp InConcl [] Whole (p z)))]
+  , testCase "conjunctive conclusions yield one lemma each" $
+      fmap length (parse (PImp (p x) (PAnd [p y, EEq (f x) y]))) @?= Just 2
+  , testCase "top-level disjunction is a component" $
+      concls (parse (POr [p x, p y])) @?= Just [AComp (comp InConcl [] Whole (POr [p x, p y]))]
+  , testCase "isEquality recognises == and <=>" $ do
+      isEquality (EEq x y) @?= Just (x, y)
+      isEquality (PIff x y) @?= Just (x, y)
+      isEquality (p x) @?= Nothing
+  , testCase "equality side that is an equality is rejected" $
+      parse (EEq (EEq x y) z) @?= Nothing
+  , testCase "equality side that is a conjunction is rejected" $
+      parse (EEq (f x) (PAnd [p x, p y])) @?= Nothing
+  , testCase "bad equality nested in a hypothesis is rejected" $
+      parse (PImp (PImp (EEq (EEq x y) z) (p y)) (p z)) @?= Nothing
+  ]
