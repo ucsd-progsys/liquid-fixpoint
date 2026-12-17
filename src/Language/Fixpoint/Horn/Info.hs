@@ -63,41 +63,32 @@ goS :: KVEnv a -> F.IBindEnv ->  F.BindEnv a -> H.Cstr a
 
 goS kve env be c = (be', subcs)
   where
-    (be', subcs) = goS' kve env Nothing be c
+    (be', subcs) = goS' kve env be c
 
-goS' :: KVEnv a -> F.IBindEnv -> Maybe F.SortedReft -> F.BindEnv a -> H.Cstr a
+-- | Every constraint gets a fresh value variable: the binders of a constraint
+--   are all in its environment, so that none of them is mistaken for the value
+--   variable of the kvars in the head (#855).
+goS' :: KVEnv a -> F.IBindEnv -> F.BindEnv a -> H.Cstr a
     -> (F.BindEnv a, [F.SubC a])
-goS' kve env lhs be (H.Head p l) = (be, [subc])
+goS' kve env be (H.Head p l) = (be, [subc])
   where
-    subc                        = myMkSubC env lhs rhs Nothing [] l
-    rhs                         = updSortedReft kve lhs p
+    subc                        = F.mkSubC env lhs rhs Nothing [] l
+    lhs                         = F.trueSortedReft F.intSort
+    rhs                         = F.RR F.intSort (F.Reft (F.dummySymbol, predExpr kve p))
 
-goS' kve env lhs be (H.CAnd cs)  = (be', concat subcss)
+goS' kve env be (H.CAnd cs)  = (be', concat subcss)
   where
-    (be', subcss)               = L.mapAccumL (goS' kve env lhs) be cs
+    (be', subcss)               = L.mapAccumL (goS' kve env) be cs
 
-goS' kve env _   be (H.All b c)  = (be'', subcs)
+goS' kve env be (H.All b c)  = (be'', subcs)
   where
-    (be'', subcs)               = goS' kve env' (Just bSR) be' c
+    (be'', subcs)               = goS' kve env' be' c
     (bId, be')                  = F.insertBindEnv (H.bSym b) bSR (H.bMeta b) be
     bSR                         = bindSortedReft kve b
     env'                        = F.insertsIBindEnv [bId] env
 
-myMkSubC :: F.IBindEnv -> Maybe F.SortedReft -> F.SortedReft -> Maybe Integer -> F.Tag -> a -> F.SubC a
-myMkSubC be lhsMb rhs x y z = F.mkSubC be lhs rhs x y z
-  where
-    lhs = Mb.fromMaybe def lhsMb
-    def = F.trueSortedReft (F.sr_sort rhs)
-
 bindSortedReft :: KVEnv a -> H.Bind a -> F.SortedReft
 bindSortedReft kve (H.Bind x t p _) = F.RR t (F.Reft (x, predExpr kve p))
-
-updSortedReft :: KVEnv a -> Maybe F.SortedReft -> H.Pred -> F.SortedReft
-updSortedReft kve lhs p = F.RR s (F.Reft (v, predExpr kve p))
-   where
-      (s, v) = case lhs of
-                 Just (F.RR ss (F.Reft (vv, _))) -> (ss, vv)
-                 Nothing                       -> (F.intSort, F.dummySymbol)
 
 predExpr :: KVEnv a -> H.Pred -> F.Expr
 predExpr kve        = go
