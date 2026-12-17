@@ -6,6 +6,7 @@
 - Lower the heads of Horn constraints with a fresh value variable, so that
   their binders stay in scope for the kvars
   [#855](https://github.com/ucsd-progsys/liquid-fixpoint/issues/855)
+  [#874](https://github.com/ucsd-progsys/liquid-fixpoint/pull/874)
 
 ## 0.9.6.3.8 (2026-12-01)
 
