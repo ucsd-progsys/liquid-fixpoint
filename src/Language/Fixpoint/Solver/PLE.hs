@@ -26,6 +26,7 @@ module Language.Fixpoint.Solver.PLE
   , ICtx(..)
   , Knowledge(..)
   , simplify
+  , getCandidates
   )
   where
 
@@ -48,6 +49,8 @@ import           Language.Fixpoint.Solver.Sanitize        (symbolEnv)
 import           Language.Fixpoint.Solver.Simplify
 import           Language.Fixpoint.Solver.Solution (CombinedEnv(..), applyInSortedReft)
 import           Language.Fixpoint.Solver.Rewrite as Rewrite
+import           Language.Fixpoint.Solver.Lemmas (Polarity(Pos, Neg))
+import qualified Language.Fixpoint.Solver.Lemmas as Lemmas
 
 import Language.REST.OCAlgebra as OC
 import Language.REST.ExploredTerms as ExploredTerms
@@ -385,8 +388,9 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
         then return ictx
         else do liftSMT $ SMT.smtAssertDecl $ pAndNoDedup $ S.toList $ icAssms ictx
                 let ictx' = ictx { icAssms = mempty }
-                    (scopes, candSets) = unzip $ M.toList $ icCands ictx
-                    cands = map S.toList candSets
+                    (scopes, candMaps) = unzip $ M.toList $ icCands ictx
+                    candList = map M.toList candMaps
+                    cands = map (map fst) candList
                 (candss, uss) <- unzip <$> zipWithM (evalCand ictx' i) scopes cands
                 let noCandidateChanged = all and $ zipWith (zipWith eqCand) candss cands
                     unknownEqs = M.unionWith S.difference (M.fromList (zip scopes uss)) (icEquals ictx)
@@ -403,11 +407,13 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
                         { icEquals = M.unionWith S.union (icEquals ictx) unknownEqs
                         , icAssms  = S.filter (not . isTautoPred) eqsSMT
                         }
-                  go (ictx'' { icCands = M.fromList $ zip scopes (map (S.fromList . concat) candss) }) (i + 1)
+                  go (ictx'' { icCands = M.fromList $ zip scopes (zipWith rebuildCands candList candss) }) (i + 1)
 
     testForInconsistentEnvironment :: EvalST Bool
     testForInconsistentEnvironment =
       knPredsEvalST γ PFalse
+
+    rebuildCands cl css = M.fromListWith (<>) [ (e, p) | ((_, p), es) <- zip cl css, e <- es ]
 
     eqCand [e0] e1 = e0 == e1
     eqCand _ _ = False
@@ -465,7 +471,7 @@ data InstEnv a = InstEnv
 
 data ICtx    = ICtx
   { icAssms              :: S.HashSet Pred           -- ^ Equalities converted to SMT format
-  , icCands              :: M.HashMap ExScope (S.HashSet Expr)  -- ^ "Candidates" for unfolding
+  , icCands              :: M.HashMap ExScope (M.HashMap Expr Polarity)  -- ^ "Candidates" for unfolding, with the polarity at which they occur
   , icEquals             :: M.HashMap ExScope EvEqualities      -- ^ Accumulated equalities
   , icSimpl              :: !ConstMap                -- ^ Map of expressions to constants
   , icSubcId             :: Maybe SubcId             -- ^ Current subconstraint ID
@@ -532,7 +538,7 @@ updCtx
   -> (ICtx, [(Symbol, Sort)])
 updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
     ( ictx { icAssms  = S.fromList ctxEqs
-           , icCands  = M.unionWith S.union candsPerExScope (icCands ictx)
+           , icCands  = M.unionWith (M.unionWith (<>)) candsPolarity (icCands ictx)
            , icSimpl  = icSimpl ictx <> econsts
            , icSubcId = cidMb
            , icANFs   = anfBinds
@@ -573,6 +579,9 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
     candsPerExScopeNoRHS = M.fromListWith S.union $ ([], S.empty) : drop 1 deANFedCands
     -- ebs expects all keys to contain disjoint sets of bindings
     candsPerExScope = M.unionWith S.union candsPerExScopeNoRHS $ M.fromListWith S.union (take 1 deANFedCands)
+
+    candsPolarity = M.fromListWith (M.unionWith (<>)) $ ([], mempty) :
+      [ (scope, M.singleton e p) | ((scope, s), p) <- zip deANFedCands (Pos : repeat Neg), e <- S.toList s ]
 
     deANFedCands = map (second S.singleton . prenexExistentials) $
       -- We only call 'deANF' if necessary.
@@ -1791,3 +1800,14 @@ prenexExistentials = go
 -- of existential scopes to their bodies.
 reconstructExistentials :: M.HashMap ExScope (S.HashSet Expr) -> [Expr]
 reconstructExistentials m = [ pExist s (pAndNoDedup $ S.toList es) | (s, es) <- M.toList m, not (null es) ]
+
+-- | The subexpressions of the candidates of a scope, with the polarity at
+-- which they occur. This is the input of the lemma engine; candidates are
+-- shared by all the constraints of the scope, and come from 'icCands'.
+getCandidates :: ICtx -> ExScope -> [PolSubExpr]
+getCandidates ictx scope =
+  [ sub
+  | (top, pol) <- M.toList $ M.lookupDefault mempty scope (icCands ictx)
+  , p <- case pol of { Lemmas.Both -> [Pos, Neg]; _ -> [pol] }
+  , sub <- subExprsPol p top
+  ]
