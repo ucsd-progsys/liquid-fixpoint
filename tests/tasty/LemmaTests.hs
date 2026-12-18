@@ -36,7 +36,7 @@ concls :: Maybe [Lemma] -> Maybe [Atom]
 concls = fmap (map lemConcl)
 
 tests :: TestTree
-tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests, subExprTests, candidateTests, matchPartialTests]
+tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests, subExprTests, candidateTests, matchPartialTests, initialPendingTests]
 
 lemmaParsingTests :: TestTree
 lemmaParsingTests = testGroup "Parsing"
@@ -176,3 +176,40 @@ matchPartialTests = testGroup "matchPartial"
       let r = matchPartial ["x", "y"] (Su mempty) (f x `EApp` y) (f z `EApp` x)
       in  (r >>= \su -> matchPartial ["x", "y"] su (f x `EApp` y) (f z `EApp` x)) @?= r
   ]
+
+initialPendingTests :: TestTree
+initialPendingTests = testGroup "initialPending"
+  [ testCase "equality in the conclusion matches either side, any polarity" $ do
+      let l = lemma [] (PAtom Eq (f x) (f y))
+      map (matchedSides l) [Pos, Neg, Both] @?= replicate 3 [LeftSide, RightSide]
+  , testCase "equality in a hypothesis matches only Neg" $ do
+      let l = lemma [PAtom Eq (f x) y] (p x)
+      matchedSides l Pos @?= []
+      matchedSides l Neg @?= [LeftSide]
+  , testCase "non-equality conclusion matches only Pos" $ do
+      let l = lemma [] (p x)
+      length (initialPending l (cand Pos (p z))) @?= 1
+      length (initialPending l (cand Neg (p z))) @?= 0
+  , testCase "non-equality hypothesis matches only Neg" $ do
+      let l = lemma [p x] (PAtom Lt x y)
+      map (cmpPath . fst) (concatMap plMatched (initialPending l (cand Neg (p z))))
+        @?= [ComponentPath (InHyp 0) [] Whole]
+      length (initialPending l (cand Pos (p z))) @?= 0
+  , testCase "antecedent of a nested implication flips the polarity" $ do
+      let l = Lemma vs [BImp (BAtom (AComp (Component (ComponentPath (InHyp 0) [Ante] Whole) (p x))) )
+                             (BAtom (AComp (Component (ComponentPath (InHyp 0) [Cons] Whole) (p y))))]
+                       (AComp (Component (ComponentPath InConcl [] Whole) (PAtom Lt x y)))
+      length (initialPending l (cand Pos (p z))) @?= 1
+  , testCase "bare variable components are not matched" $
+      length (initialPending (lemma [] x) (cand Pos z)) @?= 0
+  , testCase "the substitution binds the variables of the component" $
+      [ plSubst pl | pl <- initialPending (lemma [] (p x)) (cand Pos (p z)) ]
+        @?= [Su (M.fromList [("x", z)])]
+  ]
+  where
+    cand pol e = Candidate e pol ()
+    lemma hs c = case lemmaFromExpr vs (foldr PImp c hs) of
+      Right [l] -> l
+      _         -> error "lemma did not parse into exactly one lemma"
+    matchedSides l pol =
+      [ cpSide (cmpPath c) | pl <- initialPending l (cand pol (f z)), (c, _) <- plMatched pl ]
