@@ -27,24 +27,20 @@ module Language.Fixpoint.Solver.Lemmas
   , atomToExpr
   , bodyToExpr
   , uncoveredVars
+  , Candidate(..)
+  , PendingLemma(..)
+  , lemmaComponents
+  , admits
+  , initialPending
   ) where
 
-import           Data.Hashable (Hashable)
+import           Language.Fixpoint.Solver.Polarity (Polarity(..))
+import           Language.Fixpoint.Solver.Rewrite (matchPartial)
 import qualified Data.HashSet as S
 import           GHC.Generics (Generic)
 import           Text.PrettyPrint (text, ($+$), (<+>))
 import           Language.Fixpoint.Types hiding (simplify)
 
--- | Whether a candidate occurs where it is assumed to be true or false.
-data Polarity = Pos | Neg | Both
-  deriving (Eq, Ord, Show, Generic)
-
-instance Hashable Polarity
-
--- | @Both@ is the join: an expression occurring at both polarities.
-instance Semigroup Polarity where
-  p <> q | p == q    = p
-         | otherwise = Both
 
 -- | The two kinds of equality a lemma may have: @==@ and @<=>@.
 data EqKind = EqEq | EqIff
@@ -183,3 +179,60 @@ bodyToExpr :: Body -> Expr
 bodyToExpr (BImp a b) = PImp (bodyToExpr a) (bodyToExpr b)
 bodyToExpr (BAnd xs)  = PAnd (map bodyToExpr xs)
 bodyToExpr (BAtom a)  = atomToExpr a
+
+-- | A candidate expression with the polarity at which it occurs and its
+-- ordering constraints. The expression itself lives in PLE's @icCands@.
+data Candidate oc = Candidate
+  { cdExpr :: Expr
+  , cdPol  :: Polarity
+  , cdOC   :: oc
+  }
+
+-- | A lemma with some of its variables instantiated by matching components
+-- against candidates.
+data PendingLemma oc = PendingLemma
+  { plLemma   :: Lemma
+  , plSubst   :: Subst
+  , plMatched :: [(Component, Candidate oc)]
+  }
+
+-- | The components of a lemma with the polarity a candidate must have to be
+-- matched against them. @Nothing@ means any polarity (equality sides in the
+-- conclusion, as equalities are bidirectional).
+--
+-- Hypotheses are @Neg@, flipped under the antecedent of a nested implication.
+lemmaComponents :: Lemma -> [(Component, Maybe Polarity)]
+lemmaComponents (Lemma _ hyps concl) =
+  concatMap (bodyComps Neg) hyps ++ atomComps Nothing Pos concl
+  where
+    bodyComps pol b = case b of
+      BImp a c -> bodyComps (flipPol pol) a ++ bodyComps pol c
+      BAnd xs  -> concatMap (bodyComps pol) xs
+      BAtom a  -> atomComps (Just pol) pol a
+    atomComps eqPol pol a = case a of
+      AEq _ l r -> [(l, eqPol), (r, eqPol)]
+      AComp c   -> [(c, Just pol)]
+    flipPol Pos = Neg
+    flipPol _   = Pos
+
+-- | Whether a candidate of the given polarity can match a component that
+-- requires the given polarity.
+admits :: Maybe Polarity -> Polarity -> Bool
+admits Nothing _         = True
+admits _       Both      = True
+admits (Just p) q        = p == q
+
+-- | The pending lemmas obtained by matching the candidate against one
+-- component of the lemma, starting from the empty substitution.
+--
+-- Components that are bare variables are never matched.
+initialPending :: Lemma -> Candidate oc -> [PendingLemma oc]
+initialPending lemma cand =
+  [ PendingLemma lemma su [(comp, cand)]
+  | (comp, req) <- lemmaComponents lemma
+  , admits req (cdPol cand)
+  , not (isBare (cmpExpr comp))
+  , Just su <- [matchPartial (map fst (lemVars lemma)) (Su mempty) (cmpExpr comp) (cdExpr cand)]
+  ]
+  where
+    isBare c = case dropECst c of { EVar _ -> True; _ -> False }
