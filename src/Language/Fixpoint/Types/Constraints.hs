@@ -90,6 +90,8 @@ module Language.Fixpoint.Types.Constraints (
   , mkEquation
   , Rewrite  (..)
   , AutoRewrite (..)
+  , mkEqRewrite
+  , arEquality
   , dedupAutoRewrites
   , LocalRewritesEnv (..)
   , LocalRewrites (..)
@@ -1131,13 +1133,25 @@ ppArgs :: (PPrint a) => [a] -> Doc
 ppArgs = parens . intersperse ", " . fmap pprint
 
 
+-- | A lemma @forall args. hyps => concl@. Refinements in 'arArgs' are checked
+-- as hypotheses too. A plain equality rewrite has no hypotheses and an
+-- equality as conclusion, see 'mkEqRewrite'.
 data AutoRewrite = AutoRewrite
-  { arArgs :: [SortedReft]
-  , arLHS  :: Expr
-  , arRHS  :: Expr
+  { arArgs  :: [SortedReft]
+  , arHyps  :: [Expr]
+  , arConcl :: Expr
 } deriving (Eq, Ord, Show, Generic)
 
 instance Hashable AutoRewrite
+
+mkEqRewrite :: [SortedReft] -> Expr -> Expr -> AutoRewrite
+mkEqRewrite args lhs rhs = AutoRewrite args [] (PAtom Eq lhs rhs)
+
+-- | The sides of the conclusion if it is an equality.
+arEquality :: AutoRewrite -> Maybe (Expr, Expr)
+arEquality (AutoRewrite _ _ (PAtom Eq l r)) = Just (l, r)
+arEquality (AutoRewrite _ _ (PIff l r))     = Just (l, r)
+arEquality _                                = Nothing
 
 autoRWToFix :: M.HashMap SubcId [AutoRewrite] -> Doc
 autoRWToFix autoRW =
@@ -1147,14 +1161,13 @@ autoRWToFix autoRW =
   where
     rewrites = dedupAutoRewrites autoRW
 
-    fixRW rw@(AutoRewrite args lhs rhs) =
+    fixRW rw@(AutoRewrite args hyps concl) =
         text ("autorewrite " ++ show (hash rw))
         <+> hsep (map toFix args)
         <+> text "="
         <+> text "{"
-        <+> toFix lhs
-        <+> text "="
-        <+> toFix rhs
+        <+> hsep [ toFix h <+> text "=>" | h <- hyps ]
+        <+> toFix concl
         <+> text "}"
 
     rwsMapping = do

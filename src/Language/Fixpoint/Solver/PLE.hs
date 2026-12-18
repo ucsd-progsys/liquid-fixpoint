@@ -1490,7 +1490,7 @@ knowledge cfg si = KN
     inRewrites :: Symbol -> Bool
     inRewrites e =
       let
-        symbs = Mb.mapMaybe (lhsHead . arLHS) (concat $ M.elems $ aenvAutoRW aenv)
+        symbs = Mb.mapMaybe (\rw -> arEquality rw >>= lhsHead . fst) (concat $ M.elems $ aenvAutoRW aenv)
       in
         e `L.elem` symbs
 
