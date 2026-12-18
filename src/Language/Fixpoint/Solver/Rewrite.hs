@@ -10,6 +10,7 @@ module Language.Fixpoint.Solver.Rewrite
   , subExprsPol
   , PolSubExpr
   , matchExpr
+  , matchPartial
   , ordConstraints
   , convert
   , passesTerminationCheck
@@ -306,3 +307,14 @@ matchExpr freeVars template seenExpr = case (dropECst template, seenExpr) of
     (ELet _ rw1 rw2, ELet _ seen1 seen2) ->
       unifyAll freeVars [rw1, rw2] [seen1, seen2]
     _ -> Nothing
+
+-- | @matchPartial vs su pat e@ extends the substitution @su@ with bindings
+-- for the variables of @vs@ so that @subst su' pat == e@ (up to casts).
+--
+-- Fails if the match would bind a variable already in @su@ to a different
+-- expression. Only variables in @vs@ are bound.
+matchPartial :: [Symbol] -> Subst -> Expr -> Expr -> Maybe Subst
+matchPartial vs (Su old) pat e = do
+  Su new <- matchExpr vs pat e
+  guard $ and [ dropECst v == dropECst v' | (x, v) <- M.toList old, Just v' <- [M.lookup x new] ]
+  return $ Su (M.union old new)
