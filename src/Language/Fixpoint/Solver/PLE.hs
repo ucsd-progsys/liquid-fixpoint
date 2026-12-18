@@ -26,6 +26,7 @@ module Language.Fixpoint.Solver.PLE
   , ICtx(..)
   , Knowledge(..)
   , simplify
+  , getCandidates
   )
   where
 
@@ -48,6 +49,8 @@ import           Language.Fixpoint.Solver.Sanitize        (symbolEnv)
 import           Language.Fixpoint.Solver.Simplify
 import           Language.Fixpoint.Solver.Solution (CombinedEnv(..), applyInSortedReft)
 import           Language.Fixpoint.Solver.Rewrite as Rewrite
+import           Language.Fixpoint.Solver.Lemmas (Polarity(Pos, Neg))
+import qualified Language.Fixpoint.Solver.Lemmas as Lemmas
 
 import Language.REST.OCAlgebra as OC
 import Language.REST.ExploredTerms as ExploredTerms
@@ -436,7 +439,8 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
         then return ictx
         else do liftSMT $ SMT.smtAssertDecl $ pAndNoDedup $ S.toList $ icAssms ictx
                 let ictx' = ictx { icAssms = mempty }
-                    cands = S.toList $ icCands ictx
+                    candList = M.toList $ icCands ictx
+                    cands = map fst candList
                 (candss, us) <- evalCands ictx' i cands
                 let noCandidateChanged = and $ zipWith eqCand candss cands
                     unknownEqs = S.difference us (icEquals ictx)
@@ -450,11 +454,14 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
                         { icEquals = S.union (icEquals ictx) unknownEqs
                         , icAssms  = S.filter (not . isTautoPred) eqsSMT
                         }
-                  go (ictx'' { icCands = S.fromList (concat candss) }) (i + 1)
+                  go (ictx'' { icCands = rebuildCands candList candss }) (i + 1)
 
     testForInconsistentEnvironment :: EvalST Bool
     testForInconsistentEnvironment =
       knPredsEvalST γ PFalse
+
+    rebuildCands cl css = M.fromListWith (<>) [ (e, p) | ((_, p), es) <- zip cl css, e <- es ]
+
 
     eqCand [e0] e1 = e0 == e1
     eqCand _ _ = False
@@ -580,7 +587,7 @@ data PleAcc a = PleAcc
 
 data ICtx    = ICtx
   { icAssms              :: S.HashSet Pred           -- ^ Equalities converted to SMT format
-  , icCands              :: S.HashSet Expr           -- ^ "Candidates" for unfolding
+  , icCands              :: M.HashMap Expr Polarity  -- ^ "Candidates" for unfolding, with the polarity at which they occur
   , icEquals             :: EvEqualities             -- ^ Accumulated equalities
   , icSimpl              :: !ConstMap                -- ^ Map of expressions to constants
   , icSubcId             :: Maybe SubcId             -- ^ Current subconstraint ID
@@ -662,7 +669,7 @@ updCtx
   -> (ICtx, [(Symbol, Sort)])
 updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
     ( ictx { icAssms  = S.fromList ctxEqs
-           , icCands  = S.union candsAll (icCands ictx)
+           , icCands  = M.unionWith (<>) candsPolarity (icCands ictx)
            , icSimpl  = icSimpl ictx <> econsts
            , icSubcId = cidMb
            , icANFs   = anfBinds
@@ -712,7 +719,8 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
     newLRWs   = Mb.mapMaybe (`lookupLocalRewrites` ieLRWs) delta
 
     candsNoRHS = S.fromList [ e | (vs, e) <- drop 1 deANFedCands, null vs ]
-    candsAll   = S.fromList $ map snd deANFedCands
+
+    candsPolarity = M.fromListWith (<>) [ (e, p) | ((_, e), p) <- zip deANFedCands (Pos : repeat Neg) ]
 
     deANFedCands = map prenexExistentials $
       -- We only call 'deANF' if necessary.
@@ -1938,3 +1946,15 @@ prenexExistentials = go
       let (bss, es') = unzip (map go es)
       in (concat bss, POr es')
     go e = ([], e)
+
+-- | The subexpressions of the candidates, with the polarity at which they
+-- occur. This is the input of the lemma engine; candidates are shared by all
+-- the constraints below the current node, and come from 'icCands'.
+getCandidates :: ICtx -> [PolSubExpr]
+getCandidates ictx =
+  [ sub
+  | (top, pol) <- M.toList $ icCands ictx
+  , p <- case pol of { Lemmas.Both -> [Pos, Neg]; _ -> [pol] }
+  , sub <- subExprsPol p top
+  ]
+

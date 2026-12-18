@@ -3,7 +3,10 @@
 module LemmaTests (tests) where
 
 import Language.Fixpoint.Solver.Lemmas
+import qualified Language.Fixpoint.Solver.Lemmas as Lemmas
 import Language.Fixpoint.Solver.Rewrite (subExprs, subExprsPol)
+import Language.Fixpoint.Solver.PLE (ICtx(..), getCandidates)
+import qualified Data.HashMap.Strict as M
 import Language.Fixpoint.Types
 import Language.Fixpoint.Parse (autoRewriteP, doParse')
 import Test.Tasty
@@ -33,7 +36,7 @@ concls :: Maybe [Lemma] -> Maybe [Atom]
 concls = fmap (map lemConcl)
 
 tests :: TestTree
-tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests, subExprTests]
+tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests, subExprTests, candidateTests]
 
 lemmaParsingTests :: TestTree
 lemmaParsingTests = testGroup "Parsing"
@@ -128,3 +131,34 @@ subExprTests = testGroup "subExprsPol"
   ]
   where
     pols q e = [ (s, o) | (s, o, _) <- subExprsPol q e ]
+
+candidateTests :: TestTree
+candidateTests = testGroup "getCandidates"
+  [ testCase "candidates carry the polarity of where they come from" $
+      let goal = p x
+          hyp = p y
+          ictx = emptyICtx
+            { icCands = M.fromList [(goal, Pos), (hyp, Neg)]
+            }
+      in  [ (e, o) | (e, o, _) <- getCandidates ictx ] @?=
+            sortedOn [(goal, Pos), (x, Pos), (hyp, Neg), (y, Neg)]
+  , testCase "a candidate shared by several constraints is reported once per polarity" $
+      let ictx = emptyICtx
+            { icCands = M.fromList [(x, Lemmas.Both)]
+            }
+      in  length (getCandidates ictx) @?= 2
+  ]
+  where
+    sortedOn = id
+    emptyICtx = ICtx
+      { icAssms = mempty, icCands = mempty, icEquals = mempty, icSimpl = mempty
+      , icSubcId = Nothing, icANFs = [], icLRWs = mempty
+      , icEtaBetaFlag = False, icExtensionalityFlag = False
+      , icLocalRewritesFlag = False, icBindIds = mempty
+      , icExVars = []
+      , icFreshExistentialCounter = 0
+      , icInitialLHSs = mempty
+      , icGoalVars = []
+      , icNodeVars = []
+      , icNodeRepl = []
+      }
