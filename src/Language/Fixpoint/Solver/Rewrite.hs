@@ -7,6 +7,8 @@
 module Language.Fixpoint.Solver.Rewrite
   ( getRewrite
   , subExprs
+  , subExprsPol
+  , PolSubExpr
   , matchExpr
   , ordConstraints
   , convert
@@ -31,6 +33,7 @@ import           GHC.IO.Handle.Types (Handle)
 import           GHC.Generics
 import           Text.PrettyPrint (text)
 import           Language.Fixpoint.Types.Config (RESTOrdering(..))
+import           Language.Fixpoint.Solver.Lemmas (Polarity(..))
 import           Language.Fixpoint.Types hiding (simplify)
 import           Language.Fixpoint.Smt.Types (SmtM)
 import           Language.REST
@@ -156,97 +159,83 @@ getRewrite aoc rwArgs c subE rw@(AutoRewrite args hyps _) =
       valid <- MaybeT $ Just <$> isRWValid rwArgs (subst su e)
       guard valid
 
--- | Produces all the subexpressions of an expression.
+-- | A subexpression with the polarity it occurs in, and a function that
+-- rebuilds its context.
+type PolSubExpr = (Expr, Polarity, Expr -> Expr)
+
+-- | Produces all the subexpressions of an expression that rewrites apply to.
+--
+-- Each result @(s, f)@ satisfies @f s == e@.
 subExprs :: Expr -> [SubExpr]
-subExprs e = (e,id):subExprs' e
+subExprs e = [ (s, f) | (s, _, f) <- subExprsWith False Pos e ]
 
--- | Like 'subExprs', but does not include the expression itself.
-subExprs' :: Expr -> [SubExpr]
-subExprs' (EIte c lhs rhs)  = c''
-  where
-    c' = subExprs c
-    c'' = map (\(e, f) -> (e, \e' -> EIte (f e') lhs rhs)) c'
-
-subExprs' (EBin op lhs rhs) = lhs'' ++ rhs''
-  where
-    lhs' = subExprs lhs
-    rhs' = subExprs rhs
-    lhs'' :: [SubExpr]
-    lhs'' = map (\(e, f) -> (e, \e' -> EBin op (f e') rhs)) lhs'
-    rhs'' :: [SubExpr]
-    rhs'' = map (\(e, f) -> (e, \e' -> EBin op lhs (f e'))) rhs'
-
-subExprs' (PImp lhs rhs) = lhs'' ++ rhs''
-  where
-    lhs' = subExprs lhs
-    rhs' = subExprs rhs
-    lhs'' :: [SubExpr]
-    lhs'' = map (\(e, f) -> (e, \e' -> PImp (f e') rhs)) lhs'
-    rhs'' :: [SubExpr]
-    rhs'' = map (\(e, f) -> (e, \e' -> PImp lhs (f e'))) rhs'
-
-subExprs' (PIff lhs rhs) = lhs'' ++ rhs''
-  where
-    lhs' = subExprs lhs
-    rhs' = subExprs rhs
-    lhs'' :: [SubExpr]
-    lhs'' = map (\(e, f) -> (e, \e' -> PIff (f e') rhs)) lhs'
-    rhs'' :: [SubExpr]
-    rhs'' = map (\(e, f) -> (e, \e' -> PIff lhs (f e'))) rhs'
-
-subExprs' (PAtom op lhs rhs) = lhs'' ++ rhs''
-  where
-    lhs' = subExprs lhs
-    rhs' = subExprs rhs
-    lhs'' :: [SubExpr]
-    lhs'' = map (\(e, f) -> (e, \e' -> PAtom op (f e') rhs)) lhs'
-    rhs'' :: [SubExpr]
-    rhs'' = map (\(e, f) -> (e, \e' -> PAtom op lhs (f e'))) rhs'
-
-subExprs' e@EApp{} =
-  if f == EVar "Language.Haskell.Liquid.ProofCombinators.===" ||
-     f == EVar "Language.Haskell.Liquid.ProofCombinators.==." ||
-     f == EVar "Language.Haskell.Liquid.ProofCombinators.?"
-  then []
-  else concatMap replace indexedArgs
-    where
-      (f, es)          = splitEApp e
-      indexedArgs      = zip [0..] es
-      replace (i, arg) = do
-        (subArg, toArg) <- subExprs arg
-        return (subArg, \subArg' -> eApps f $ take i es ++ toArg subArg' : drop (i+1) es)
-
-subExprs' (ECst e t) =
-    [ (e', \subE -> ECst (toE subE) t) | (e', toE) <- subExprs' e ]
-
-subExprs' (PAnd es) = [ (e, PAnd . f) | (e, f) <- subs es ]
-
-subExprs' (POr es) = [ (e, POr . f) | (e, f) <- subs es ]
-
-subExprs' (ELet x e1 e2) = e1'' ++ e2''
-  where
-    e1' = subExprs e1
-    e2' = subExprs e2
-    e1'' :: [SubExpr]
-    e1'' = map (\(e, f) -> (e, \e' -> ELet x (f e') e2)) e1'
-    e2'' :: [SubExpr]
-    e2'' = map (\(e, f) -> (e, \e' -> ELet x e1 (f e'))) e2'
-
-subExprs' _ = []
-
--- | Computes the subexpressions of a list of expressions.
--- Each subexpression comes with a function that rebuilds the
--- context in which the subexpression occurs.
+-- | Produces all the subexpressions of an expression together with the
+-- polarity in which they occur, starting from the polarity of the
+-- expression itself. Used to extract the candidates of lemmas.
 --
--- > and [ es == f e | (e, f) <- subs es ]
+-- * @not e@: @e@ has the flipped polarity.
+-- * @a => b@: @a@ has the flipped polarity, @b@ keeps it.
+-- * @a <=> b@: the operands occur in both polarities.
+-- * Other subexpressions inherit the polarity of their parent.
 --
-subs :: [Expr] -> [(Expr, Expr -> [Expr])]
-subs [] = []
-subs [x] = [ (s, \e -> [f e]) | (s, f) <- subExprs x ]
-subs (x:xs) = [ (s, \e -> f e : xs) | (s, f) <- subExprs x ]
-              ++
-              [ (s, \e -> x : f e) | (s, f) <- subs xs ]
+-- Unlike 'subExprs', this traverses all the branches of if-then-else
+-- expressions and the operand of @not@.
+--
+-- Each result @(s, _, f)@ satisfies @f s == e@.
+subExprsPol :: Polarity -> Expr -> [PolSubExpr]
+subExprsPol = subExprsWith True
 
+-- | When the flag is off, the traversal is the one used by rewrites: no
+-- descent into @not@ nor into the branches of @if@, and no duplicated
+-- subexpressions for @<=>@.
+subExprsWith :: Bool -> Polarity -> Expr -> [PolSubExpr]
+subExprsWith full pol e = (e, pol, id) : inner e
+  where
+    flipP Pos = Neg
+    flipP Neg = Pos
+
+    under :: [Polarity] -> (Expr -> Expr) -> Expr -> [PolSubExpr]
+    under ps wrap c =
+      [ (s, q, wrap . f) | p <- ps, (s, q, f) <- subExprsWith full p c ]
+
+    keep = [pol]
+
+    inner :: Expr -> [PolSubExpr]
+    inner (EIte c l r) =
+      under keep (\c' -> EIte c' l r) c
+      ++ if full
+         then under keep (\l' -> EIte c l' r) l ++ under keep (EIte c l) r
+         else []
+    inner (EBin op l r) = under keep (\l' -> EBin op l' r) l ++ under keep (EBin op l) r
+    inner (PImp l r) =
+      under [flipP pol] (\l' -> PImp l' r) l ++ under keep (PImp l) r
+    inner (PIff l r) =
+      under ps (\l' -> PIff l' r) l ++ under ps (PIff l) r
+      where ps = if full then [Pos, Neg] else keep
+    inner (PAtom op l r) = under keep (\l' -> PAtom op l' r) l ++ under keep (PAtom op l) r
+    inner a@EApp{} =
+      if f == EVar "Language.Haskell.Liquid.ProofCombinators.===" ||
+         f == EVar "Language.Haskell.Liquid.ProofCombinators.==." ||
+         f == EVar "Language.Haskell.Liquid.ProofCombinators.?"
+      then []
+      else concat
+             [ under keep (\arg' -> eApps f $ take i es ++ arg' : drop (i+1) es) arg
+             | (i, arg) <- zip [0 :: Int ..] es ]
+      where
+        (f, es) = splitEApp a
+    inner (ECst c t) =
+      [ (s, q, \s' -> ECst (g s') t) | (s, q, g) <- inner c ]
+    inner (PAnd es) = underList PAnd es
+    inner (POr es)  = underList POr es
+    inner (PNot c)
+      | full      = under [flipP pol] PNot c
+      | otherwise = []
+    inner (ELet x l r) = under keep (\l' -> ELet x l' r) l ++ under keep (ELet x l) r
+    inner _ = []
+
+    underList wrap es =
+      concat [ under keep (\x' -> wrap (take i es ++ x' : drop (i+1) es)) x
+             | (i, x) <- zip [0 :: Int ..] es ]
 
 unifyAll :: [Symbol] -> [Expr] -> [Expr] -> Maybe Subst
 unifyAll _ []     []               = Just (Su M.empty)
