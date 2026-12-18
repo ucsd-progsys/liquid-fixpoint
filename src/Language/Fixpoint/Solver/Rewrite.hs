@@ -34,7 +34,7 @@ import           GHC.IO.Handle.Types (Handle)
 import           GHC.Generics
 import           Text.PrettyPrint (text)
 import           Language.Fixpoint.Types.Config (RESTOrdering(..))
-import           Language.Fixpoint.Solver.Lemmas (Polarity(..))
+import           Language.Fixpoint.Solver.Polarity (Polarity(..))
 import           Language.Fixpoint.Types hiding (simplify)
 import           Language.Fixpoint.Smt.Types (SmtM)
 import           Language.REST
