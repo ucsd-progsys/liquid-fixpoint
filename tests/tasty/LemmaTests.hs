@@ -36,7 +36,7 @@ concls :: Maybe [Lemma] -> Maybe [Atom]
 concls = fmap (map lemConcl)
 
 tests :: TestTree
-tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests, subExprTests, candidateTests, matchPartialTests, initialPendingTests]
+tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests, subExprTests, candidateTests, matchPartialTests, initialPendingTests, lemmaStateTests]
 
 lemmaParsingTests :: TestTree
 lemmaParsingTests = testGroup "Parsing"
@@ -213,3 +213,66 @@ initialPendingTests = testGroup "initialPending"
       _         -> error "lemma did not parse into exactly one lemma"
     matchedSides l pol =
       [ cpSide (cmpPath c) | pl <- initialPending l (cand pol (f z)), (c, _) <- plMatched pl ]
+
+lemmaStateTests :: TestTree
+lemmaStateTests = testGroup "LemmaState"
+  [ testCase "headKey" $ do
+      headKey ["f"] (EApp (EVar "f") x) @?= Just HKWild
+      headKey [] (EApp (EVar "g") x) @?= Just (HKApp "g" 1)
+      headKey [] x @?= Nothing
+  , testCase "lookup returns lemmas with an admissible unmatched component" $ do
+      let st = newLemmaState [lemma1, lemma2]
+      length (pendingFor (HKApp "p" 1) Neg st) @?= 1
+      length (pendingFor (HKApp "p" 1) Pos st) @?= 0
+      length (pendingFor (HKApp "q" 1) Pos st) @?= 1
+      length (pendingFor (HKApp "g" 1) Pos st) @?= 0
+  , testCase "wildcard bucket is included" $ do
+      let st = newLemmaState [lemmaW]
+      length (pendingFor (HKApp "anything" 1) Pos st) @?= 1
+  , testCase "equal pending lemmas are registered once" $ do
+      let pl = firstPending lemma1 (Candidate (p z) Neg (1 :: Int))
+          st0 = newLemmaState [lemma1]
+      (r1, st1) <- registerPending ops pl st0
+      (r2, st2) <- registerPending ops pl st1
+      (r1, r2) @?= (Fresh, Unchanged)
+      M.size (lsPendingSeen st2) @?= 2
+  , testCase "collision keeps the weaker constraints" $ do
+      let cand n = firstPending lemma1 (Candidate (p z) Neg n)
+      (_, st1) <- registerPending ops (cand 5) (newLemmaState [lemma1])
+      (r, st2) <- registerPending ops (cand 3) st1
+      r @?= Weakened
+      map (cdOC . snd) (concatMap plMatched (M.elems (lsPendingSeen st2))) @?= [3]
+      (r', _) <- registerPending ops (cand 4) st2
+      r' @?= Unchanged
+  , testCase "collision uses the union if neither is weaker" $ do
+      let cand n = firstPending lemma1 (Candidate (p z) Neg n)
+      (_, st1) <- registerPending setOps (cand [1]) (newLemmaState [lemma1])
+      (_, st2) <- registerPending setOps (cand [2]) st1
+      map (cdOC . snd) (concatMap plMatched (M.elems (lsPendingSeen st2))) @?= [[1, 2 :: Int]]
+  , testCase "instantiated lemmas are deduplicated" $ do
+      let pl = firstPending lemma1 (Candidate (p z) Neg (1 :: Int))
+          pl' = pl { plSubst = Su (M.fromList [("x", z), ("y", y)]) }
+      case mkInstLemma pl' of
+        Nothing -> assertFailure "should be fully instantiated"
+        Just (k, il) -> do
+          (r1, st1) <- registerInstantiated ops k il (newLemmaState [lemma1])
+          (r2, _) <- registerInstantiated ops k il st1
+          (r1, r2) @?= (Fresh, Unchanged)
+  ]
+  where
+    lemma1 = mkLemma [p x] (PAtom Lt x y)
+    lemma2 = mkLemma [] (EApp (EVar "q") x)
+    lemmaW = either (error "w") (firstLemma) (lemmaFromExpr [("g", intSort), ("x", intSort)] (PAtom Eq (EApp (EVar "g") x) x))
+    mkLemma hs c = case lemmaFromExpr vs (foldr PImp c hs) of
+      Right [l] -> l
+      _         -> error "lemma"
+    ops :: OCOps IO Int
+    ops = OCOps (\a b -> return (a <= b)) (\a b -> return (max a b))
+    setOps :: OCOps IO [Int]
+    setOps = OCOps (\a b -> return (all (`elem` b) a && a == b)) (\a b -> return (a ++ b))
+    firstLemma ls = case ls of { (l:_) -> l; [] -> error "no lemma" }
+
+firstPending :: Lemma -> Candidate oc -> PendingLemma oc
+firstPending l c = case initialPending l c of
+  (pl:_) -> pl
+  []     -> error "no pending lemma"
