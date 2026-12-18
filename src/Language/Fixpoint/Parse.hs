@@ -61,6 +61,7 @@ module Language.Fixpoint.Parse (
   , refDefP      -- (Sorted) Refinements with default binder
   , refBindP     -- (Sorted) Refinements with configurable sub-parsers
   , defineP      -- function definition equations (PLE)
+  , autoRewriteP -- autorewrite lemmas (PLE)
   , defineLocalP -- local function definition equations (PLE)
   , matchP       -- measure definition equations (PLE)
 
@@ -1270,11 +1271,11 @@ autoRewriteP = do
   _          <- reserved "="
   _          <- spaces
   e <- braces exprP
-  (lhs, rhs) <- case e of
-                  PAtom Eq l r -> return (l, r)
-                  _ -> error "Expected rewrite rule of the form: LHS = RHS"
-  return $ AutoRewrite args lhs rhs
-
+  let (hyps, concl) = splitImps e
+  return $ AutoRewrite args hyps concl
+  where
+    splitImps (PImp h c) = let (hs, c') = splitImps c in (h : hs, c')
+    splitImps c          = ([], c)
 
 defineP :: Parser Equation
 defineP = do

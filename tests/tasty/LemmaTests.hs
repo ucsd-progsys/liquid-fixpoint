@@ -4,6 +4,7 @@ module LemmaTests (tests) where
 
 import Language.Fixpoint.Solver.Lemmas
 import Language.Fixpoint.Types
+import Language.Fixpoint.Parse (autoRewriteP, doParse')
 import Test.Tasty
 import Test.Tasty.HUnit
 
@@ -31,7 +32,10 @@ concls :: Maybe [Lemma] -> Maybe [Atom]
 concls = fmap (map lemConcl)
 
 tests :: TestTree
-tests = testGroup "Lemmas"
+tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests]
+
+lemmaParsingTests :: TestTree
+lemmaParsingTests = testGroup "Parsing"
   [ testCase "plain equality has no hypotheses" $
       parse (EEq (f x) y) @?=
         Just [Lemma vs [] (AEq EqEq (comp InConcl [] LeftSide (f x)) (comp InConcl [] RightSide y))]
@@ -67,3 +71,22 @@ tests = testGroup "Lemmas"
   , testCase "bad equality nested in a hypothesis is rejected" $
       parse (PImp (PImp (EEq (EEq x y) z) (p y)) (p z)) @?= Nothing
   ]
+
+autoRewriteTests :: TestTree
+autoRewriteTests = testGroup "AutoRewrite"
+  [ testCase "equality rewrite round-trips" $
+      roundTrip (mkEqRewrite [arg "x"] (f x) y)
+  , testCase "hypotheses round-trip" $
+      roundTrip (AutoRewrite [arg "x", arg "y"] [p x, p y] (EEq (f x) (f y)))
+  , testCase "non-equality conclusion round-trips" $
+      roundTrip (AutoRewrite [arg "x"] [p x] (p y))
+  , testCase "arEquality sees both == and <=>" $ do
+      arEquality (mkEqRewrite [] x y) @?= Just (x, y)
+      arEquality (AutoRewrite [] [] (PIff x y)) @?= Just (x, y)
+      arEquality (AutoRewrite [] [] (p x)) @?= Nothing
+  ]
+  where
+    arg s = RR intSort (Reft (s, PTrue))
+    roundTrip rw = doParse' autoRewriteP "test" (render rw) @?= rw
+    render (AutoRewrite as hs c) =
+      unwords (map showFix as) ++ " = { " ++ concatMap (\h -> showFix h ++ " => ") hs ++ showFix c ++ " }"

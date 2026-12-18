@@ -135,8 +135,10 @@ getRewrite ::
   -> Expr
   -> AutoRewrite
   -> MaybeT SmtM (Expr, oc)
-getRewrite aoc rwArgs c subE (AutoRewrite args lhs rhs) =
+getRewrite aoc rwArgs c subE rw@(AutoRewrite args hyps _) =
   do
+    guard (null hyps)
+    (lhs, rhs) <- MaybeT $ return $ arEquality rw
     su <- MaybeT $ return $ matchExpr freeVars lhs subE
     let subE' = subst su rhs
     guard $ subE /= subE'
