@@ -4,7 +4,7 @@ module LemmaTests (tests) where
 
 import Language.Fixpoint.Solver.Lemmas
 import qualified Language.Fixpoint.Solver.Lemmas as Lemmas
-import Language.Fixpoint.Solver.Rewrite (subExprs, subExprsPol)
+import Language.Fixpoint.Solver.Rewrite (subExprs, subExprsPol, matchPartial)
 import Language.Fixpoint.Solver.PLE (ICtx(..), getCandidates)
 import qualified Data.HashMap.Strict as M
 import Language.Fixpoint.Types
@@ -36,7 +36,7 @@ concls :: Maybe [Lemma] -> Maybe [Atom]
 concls = fmap (map lemConcl)
 
 tests :: TestTree
-tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests, subExprTests, candidateTests]
+tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests, subExprTests, candidateTests, matchPartialTests]
 
 lemmaParsingTests :: TestTree
 lemmaParsingTests = testGroup "Parsing"
@@ -159,3 +159,20 @@ candidateTests = testGroup "getCandidates"
       , icLocalRewritesFlag = False, icBindIds = mempty
       , icFreshExistentialCounter = 0, icInitialLHSs = mempty
       }
+
+matchPartialTests :: TestTree
+matchPartialTests = testGroup "matchPartial"
+  [ testCase "extends the substitution" $
+      matchPartial ["x", "y"] (Su (M.fromList [("x", z)])) (f x `EApp` y) (f z `EApp` z)
+        @?= Just (Su (M.fromList [("x", z), ("y", z)]))
+  , testCase "conflicting binding fails" $
+      matchPartial ["x"] (Su (M.fromList [("x", z)])) (f x) (f y) @?= Nothing
+  , testCase "consistent re-binding is accepted" $
+      matchPartial ["x"] (Su (M.fromList [("x", y)])) (f x) (f y)
+        @?= Just (Su (M.fromList [("x", y)]))
+  , testCase "only listed variables are bound" $
+      matchPartial ["x"] (Su mempty) (f y) (f z) @?= Nothing
+  , testCase "matching is idempotent" $
+      let r = matchPartial ["x", "y"] (Su mempty) (f x `EApp` y) (f z `EApp` x)
+      in  (r >>= \su -> matchPartial ["x", "y"] su (f x `EApp` y) (f z `EApp` x)) @?= r
+  ]
