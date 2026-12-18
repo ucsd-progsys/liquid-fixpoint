@@ -29,14 +29,22 @@ module Language.Fixpoint.Solver.Lemmas
   , uncoveredVars
   ) where
 
+import           Data.Hashable (Hashable)
 import qualified Data.HashSet as S
 import           GHC.Generics (Generic)
 import           Text.PrettyPrint (text, ($+$), (<+>))
 import           Language.Fixpoint.Types hiding (simplify)
 
 -- | Whether a candidate occurs where it is assumed to be true or false.
-data Polarity = Pos | Neg
+data Polarity = Pos | Neg | Both
   deriving (Eq, Ord, Show, Generic)
+
+instance Hashable Polarity
+
+-- | @Both@ is the join: an expression occurring at both polarities.
+instance Semigroup Polarity where
+  p <> q | p == q    = p
+         | otherwise = Both
 
 -- | The two kinds of equality a lemma may have: @==@ and @<=>@.
 data EqKind = EqEq | EqIff
