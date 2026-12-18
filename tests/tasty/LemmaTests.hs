@@ -3,6 +3,7 @@
 module LemmaTests (tests) where
 
 import Language.Fixpoint.Solver.Lemmas
+import Language.Fixpoint.Solver.Rewrite (subExprs, subExprsPol)
 import Language.Fixpoint.Types
 import Language.Fixpoint.Parse (autoRewriteP, doParse')
 import Test.Tasty
@@ -32,7 +33,7 @@ concls :: Maybe [Lemma] -> Maybe [Atom]
 concls = fmap (map lemConcl)
 
 tests :: TestTree
-tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests]
+tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests, subExprTests]
 
 lemmaParsingTests :: TestTree
 lemmaParsingTests = testGroup "Parsing"
@@ -103,3 +104,27 @@ coverageTests = testGroup "Coverage"
   , testCase "hypotheses can cover variables" $
       uncoveredVars ["x", "y"] [PAnd [p y], EEq (f x) (f x)] @?= []
   ]
+
+subExprTests :: TestTree
+subExprTests = testGroup "subExprsPol"
+  [ testCase "polarities of an implication with a negation" $
+      pols Pos (PImp (PAtom Lt x y) (PNot (p x))) @?=
+        [ (PImp (PAtom Lt x y) (PNot (p x)), Pos)
+        , (PAtom Lt x y, Neg), (x, Neg), (y, Neg)
+        , (PNot (p x), Pos), (p x, Neg), (x, Neg) ]
+  , testCase "iff operands occur in both polarities" $
+      pols Pos (PIff (p x) y) @?=
+        [ (PIff (p x) y, Pos)
+        , (p x, Pos), (x, Pos), (p x, Neg), (x, Neg)
+        , (y, Pos), (y, Neg) ]
+  , testCase "subExprs does not enter not nor iff twice" $
+      map fst (subExprs (PAnd [PNot (p x), PIff x y])) @?=
+        [PAnd [PNot (p x), PIff x y], PNot (p x), PIff x y, x, y]
+  , testCase "rebuilding the context gives back the expression" $
+      let e = PImp (PAnd [p x, PNot (PIff (f x) y)]) (EIte (p y) (f x) y)
+      in  assertBool "context law"
+            (and [ g s == e | (s, _, g) <- subExprsPol Pos e ]
+             && and [ g s == e | (s, g) <- subExprs e ])
+  ]
+  where
+    pols q e = [ (s, o) | (s, o, _) <- subExprsPol q e ]
