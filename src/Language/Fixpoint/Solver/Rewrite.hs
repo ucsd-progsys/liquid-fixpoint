@@ -24,6 +24,7 @@ import           Control.Monad.IO.Class
 import           Control.Monad.Trans.Maybe
 import           Data.Hashable
 import qualified Data.HashMap.Strict  as M
+import qualified Data.HashSet         as S
 import qualified Data.List            as L
 import qualified Data.Text as TX
 import           GHC.IO.Handle.Types (Handle)
@@ -139,6 +140,7 @@ getRewrite aoc rwArgs c subE rw@(AutoRewrite args hyps _) =
   do
     guard (null hyps)
     (lhs, rhs) <- MaybeT $ return $ arEquality rw
+    guard $ all (`S.member` syms lhs) [v | v <- freeVars, S.member v (syms rhs)]
     su <- MaybeT $ return $ matchExpr freeVars lhs subE
     let subE' = subst su rhs
     guard $ subE /= subE'

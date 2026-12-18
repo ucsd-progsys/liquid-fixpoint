@@ -32,7 +32,7 @@ concls :: Maybe [Lemma] -> Maybe [Atom]
 concls = fmap (map lemConcl)
 
 tests :: TestTree
-tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests]
+tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests]
 
 lemmaParsingTests :: TestTree
 lemmaParsingTests = testGroup "Parsing"
@@ -90,3 +90,16 @@ autoRewriteTests = testGroup "AutoRewrite"
     roundTrip rw = doParse' autoRewriteP "test" (render rw) @?= rw
     render (AutoRewrite as hs c) =
       unwords (map showFix as) ++ " = { " ++ concatMap (\h -> showFix h ++ " => ") hs ++ showFix c ++ " }"
+
+coverageTests :: TestTree
+coverageTests = testGroup "Coverage"
+  [ testCase "variables of matchable components are covered" $
+      uncoveredVars ["x", "y"] [EEq (f x) (f y)] @?= []
+  , testCase "unused variables are reported as not occurring" $
+      uncoveredVars ["x", "y"] [PImp (p x) (p x)] @?= [("y", False)]
+  , testCase "bare-variable components do not cover" $ do
+      uncoveredVars ["x", "y"] [EEq x (f y)] @?= [("x", True)]
+      uncoveredVars ["q", "x"] [PImp (EVar "q") (p x)] @?= [("q", True)]
+  , testCase "hypotheses can cover variables" $
+      uncoveredVars ["x", "y"] [PAnd [p y], EEq (f x) (f x)] @?= []
+  ]
