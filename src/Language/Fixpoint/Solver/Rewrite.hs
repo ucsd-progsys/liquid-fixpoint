@@ -193,6 +193,7 @@ subExprsWith full pol e = (e, pol, id) : inner e
   where
     flipP Pos = Neg
     flipP Neg = Pos
+    flipP Both = Both
 
     under :: [Polarity] -> (Expr -> Expr) -> Expr -> [PolSubExpr]
     under ps wrap c =
