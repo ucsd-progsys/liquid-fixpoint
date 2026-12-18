@@ -1,3 +1,5 @@
+{-# LANGUAGE DoAndIfThenElse #-}
+{-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE PatternGuards #-}
 
@@ -32,11 +34,29 @@ module Language.Fixpoint.Solver.Lemmas
   , lemmaComponents
   , admits
   , initialPending
+  , HeadKey(..)
+  , headKey
+  , OCOps(..)
+  , mergeOC
+  , PendingKey
+  , InstKey
+  , InstLemma(..)
+  , LemmaState(..)
+  , Registered(..)
+  , newLemmaState
+  , pendingFor
+  , registerPending
+  , mkInstLemma
+  , registerInstantiated
   ) where
 
 import           Language.Fixpoint.Solver.Polarity (Polarity(..))
 import           Language.Fixpoint.Solver.Rewrite (matchPartial)
 import qualified Data.HashSet as S
+import           Control.Monad (zipWithM)
+import           Data.Hashable (Hashable)
+import qualified Data.HashMap.Strict as M
+import qualified Data.List as L
 import           GHC.Generics (Generic)
 import           Text.PrettyPrint (text, ($+$), (<+>))
 import           Language.Fixpoint.Types hiding (simplify)
@@ -44,38 +64,38 @@ import           Language.Fixpoint.Types hiding (simplify)
 
 -- | The two kinds of equality a lemma may have: @==@ and @<=>@.
 data EqKind = EqEq | EqIff
-  deriving (Eq, Ord, Show, Generic)
+  deriving (Eq, Ord, Show, Generic, Hashable)
 
 -- | Whether a component sits in the i-th hypothesis or in the conclusion.
 data LemmaLoc = InHyp Int | InConcl
-  deriving (Eq, Ord, Show, Generic)
+  deriving (Eq, Ord, Show, Generic, Hashable)
 
 -- | Steps to descend inside a hypothesis 'Body'.
 data BodyStep = Ante | Cons | Conj Int
-  deriving (Eq, Ord, Show, Generic)
+  deriving (Eq, Ord, Show, Generic, Hashable)
 
 -- | Whether a component is a whole boolean component or a side of an equality.
 data Side = Whole | LeftSide | RightSide
-  deriving (Eq, Ord, Show, Generic)
+  deriving (Eq, Ord, Show, Generic, Hashable)
 
 data ComponentPath = ComponentPath
   { cpLoc   :: LemmaLoc
   , cpSteps :: [BodyStep]
   , cpSide  :: Side
-  } deriving (Eq, Ord, Show, Generic)
+  } deriving (Eq, Ord, Show, Generic, Hashable)
 
 -- | An expression whose top-level operator is not @==@, @=>@, @<=>@ or @&&@,
 -- together with its position in the lemma.
 data Component = Component
   { cmpPath :: ComponentPath
   , cmpExpr :: Expr
-  } deriving (Eq, Show, Generic)
+  } deriving (Eq, Show, Generic, Hashable)
 
 -- | A hypothesis or a conclusion of a lemma.
 data Atom
   = AEq EqKind Component Component
   | AComp Component
-  deriving (Eq, Show, Generic)
+  deriving (Eq, Show, Generic, Hashable)
 
 -- | A hypothesis. Implications in a hypothesis are preserved since they
 -- flip the polarity of their antecedent.
@@ -83,7 +103,7 @@ data Body
   = BImp Body Body
   | BAnd [Body]
   | BAtom Atom
-  deriving (Eq, Show, Generic)
+  deriving (Eq, Show, Generic, Hashable)
 
 -- | @forall lemVars. lemHyps => lemConcl@.
 -- Implications in the conclusion are flattened into hypotheses, top-level
@@ -93,7 +113,7 @@ data Lemma = Lemma
   { lemVars  :: [(Symbol, Sort)]
   , lemHyps  :: [Body]
   , lemConcl :: Atom
-  } deriving (Eq, Show, Generic)
+  } deriving (Eq, Show, Generic, Hashable)
 
 -- | The sides of an equality (@==@ or @<=>@).
 isEquality :: Expr -> Maybe (Expr, Expr)
@@ -236,3 +256,207 @@ initialPending lemma cand =
   ]
   where
     isBare c = case dropECst c of { EVar _ -> True; _ -> False }
+
+-- | The top-level operation of a component or candidate, used to index
+-- pending lemmas.
+data HeadKey
+  = HKApp Symbol Int   -- ^ application of a function or measure: name, arity
+  | HKOp Bop
+  | HKRel Brel
+  | HKNeg | HKNot | HKAnd | HKOr | HKIte | HKImp | HKIff | HKLit
+  | HKOther
+  | HKWild             -- ^ pattern headed by a quantified variable
+  deriving (Eq, Ord, Show, Generic, Hashable)
+
+-- | The head key of an expression. Bare variables have none: they are never
+-- matched. The first argument are the quantified variables of the lemma
+-- (empty for candidates).
+headKey :: [Symbol] -> Expr -> Maybe HeadKey
+headKey vs e0 = case dropECst e0 of
+  EVar _        -> Nothing
+  e@EApp{}      -> Just (appKey e 0)
+  EBin op _ _   -> Just (HKOp op)
+  PAtom r _ _   -> Just (HKRel r)
+  ENeg _        -> Just HKNeg
+  PNot _        -> Just HKNot
+  PAnd _        -> Just HKAnd
+  POr _         -> Just HKOr
+  EIte{}        -> Just HKIte
+  PImp{}        -> Just HKImp
+  PIff{}        -> Just HKIff
+  ECon _        -> Just HKLit
+  _             -> Just HKOther
+  where
+    appKey (EApp f _) n = appKey (dropECst f) (n + 1)
+    appKey (EVar f) n
+      | f `elem` vs = HKWild
+      | otherwise   = HKApp f n
+    appKey _ _ = HKOther
+
+-- | The operations on ordering constraints needed to merge pending and
+-- instantiated lemmas. They are monadic because @rest-rewrite@'s are.
+data OCOps m oc = OCOps
+  { ocNotStronger :: oc -> oc -> m Bool  -- ^ @ocNotStronger a b@: a is weaker or equal than b
+  , ocUnion       :: oc -> oc -> m oc
+  }
+
+-- | The merged constraints: the weaker of the two, or their union if none is
+-- weaker. The flag tells whether the stored (first) constraints changed.
+mergeOC :: Monad m => OCOps m oc -> oc -> oc -> m (oc, Bool)
+mergeOC ops old new = do
+  newWeaker <- ocNotStronger ops new old
+  oldWeaker <- ocNotStronger ops old new
+  if oldWeaker then return (old, False)
+  else if newWeaker then return (new, True)
+  else do
+    u <- ocUnion ops old new
+    return (u, True)
+
+mergeMatched
+  :: Monad m => OCOps m oc
+  -> [(Component, Candidate oc)] -> [(Component, Candidate oc)]
+  -> m ([(Component, Candidate oc)], Bool)
+mergeMatched ops old new = do
+  rs <- zipWithM go old new
+  return (map fst rs, any snd rs)
+  where
+    go (c, a) (_, b) = do
+      (oc, ch) <- mergeOC ops (cdOC a) (cdOC b)
+      return ((c, a { cdOC = oc }), ch)
+
+-- | Identifies a pending lemma: the lemma, the bindings found so far and the
+-- components matched.
+type PendingKey = (Lemma, [(Symbol, Expr)], [ComponentPath])
+
+-- | Identifies an instantiated lemma: the normalized hypotheses and
+-- conclusion after substitution.
+type InstKey = ([Expr], Expr)
+
+pendingKey :: PendingLemma oc -> PendingKey
+pendingKey pl =
+  ( plLemma pl
+  , L.sortOn fst [ (x, dropECst e) | let Su m = plSubst pl, (x, e) <- M.toList m ]
+  , map (cmpPath . fst) (plMatched pl)
+  )
+
+normalizePending :: PendingLemma oc -> PendingLemma oc
+normalizePending pl = pl { plMatched = L.sortOn (cmpPath . fst) (plMatched pl) }
+
+-- | A fully instantiated lemma.
+data InstLemma oc = InstLemma
+  { ilHyps      :: [Expr]
+  , ilConcl     :: Expr
+  , ilEq        :: Maybe (Expr, Expr)  -- ^ the sides, if the conclusion is an equality
+  , ilMatched   :: [(Component, Candidate oc)]
+  , ilUnmatched :: [Component]         -- ^ components not matched by a candidate
+  }
+
+data LemmaState oc = LemmaState
+  { lsLemmas       :: [Lemma]
+  , lsPending      :: M.HashMap HeadKey [PendingKey]
+      -- ^ a pending lemma is listed under the head key of each of its
+      -- unmatched matchable components
+  , lsPendingSeen  :: M.HashMap PendingKey (PendingLemma oc)
+  , lsInstantiated :: M.HashMap InstKey (InstLemma oc)
+  , lsInstEqs      :: M.HashMap Expr [InstKey]
+  , lsCandInfo     :: M.HashMap (Expr, Polarity) oc
+  , lsMaxPending   :: Int
+  }
+
+unmatchedComponents :: PendingLemma oc -> [(Component, Maybe Polarity)]
+unmatchedComponents pl =
+  [ cp | cp@(c, _) <- lemmaComponents (plLemma pl)
+       , cmpPath c `notElem` map (cmpPath . fst) (plMatched pl)
+       , Just _ <- [headKey (map fst (lemVars (plLemma pl))) (cmpExpr c)] ]
+
+-- | The state with a root pending lemma (nothing matched) for each lemma.
+newLemmaState :: [Lemma] -> LemmaState oc
+newLemmaState ls = foldl add st0 [ PendingLemma l (Su mempty) [] | l <- ls ]
+  where
+    st0 = LemmaState ls mempty mempty mempty mempty mempty 0
+    add st pl = indexPending (normalizePending pl) st
+
+indexPending :: PendingLemma oc -> LemmaState oc -> LemmaState oc
+indexPending pl st = st
+  { lsPending     = foldl ins (lsPending st) keys
+  , lsPendingSeen = M.insert k pl (lsPendingSeen st)
+  , lsMaxPending  = max (lsMaxPending st) (M.size (lsPendingSeen st) + 1)
+  }
+  where
+    k = pendingKey pl
+    vs = map fst (lemVars (plLemma pl))
+    keys = L.nub [ hk | (c, _) <- unmatchedComponents pl, Just hk <- [headKey vs (cmpExpr c)] ]
+    ins m hk = M.insertWith (flip (++)) hk [k] m
+
+-- | The pending lemmas with an unmatched component that has the given head
+-- key (or is headed by a quantified variable) and admits the polarity.
+pendingFor :: HeadKey -> Polarity -> LemmaState oc -> [(PendingLemma oc, Component)]
+pendingFor hk pol st =
+  [ (pl, c)
+  | key <- L.nub [hk, HKWild]
+  , k <- M.lookupDefault [] key (lsPending st)
+  , Just pl <- [M.lookup k (lsPendingSeen st)]
+  , (c, req) <- unmatchedComponents pl
+  , headKey (map fst (lemVars (plLemma pl))) (cmpExpr c) == Just key
+  , admits req pol
+  ]
+
+-- | What happened when registering a lemma.
+data Registered
+  = Fresh        -- ^ not seen before
+  | Weakened     -- ^ seen before; the stored ordering constraints got weaker
+  | Unchanged    -- ^ seen before; nothing changed
+  deriving (Eq, Show)
+
+-- | Adds a pending lemma, or merges its ordering constraints into the stored
+-- equal one.
+registerPending
+  :: Monad m => OCOps m oc -> PendingLemma oc -> LemmaState oc
+  -> m (Registered, LemmaState oc)
+registerPending ops pl0 st = case M.lookup (pendingKey pl) (lsPendingSeen st) of
+  Nothing -> return (Fresh, indexPending pl st)
+  Just old -> do
+    (ms, ch) <- mergeMatched ops (plMatched old) (plMatched pl)
+    return $ if ch
+      then (Weakened, st { lsPendingSeen = M.insert (pendingKey pl) old { plMatched = ms } (lsPendingSeen st) })
+      else (Unchanged, st)
+  where pl = normalizePending pl0
+
+-- | Instantiates a pending lemma that binds all the variables of the lemma.
+mkInstLemma :: PendingLemma oc -> Maybe (InstKey, InstLemma oc)
+mkInstLemma pl
+  | all (`M.member` bound) (map fst (lemVars lemma)) = Just (key, il)
+  | otherwise = Nothing
+  where
+    lemma = plLemma pl
+    Su bound = plSubst pl
+    inst = subst (plSubst pl)
+    hyps = L.sort (map (inst . bodyToExpr) (lemHyps lemma))
+    concl = inst (atomToExpr (lemConcl lemma))
+    key = (hyps, concl)
+    il = InstLemma
+      { ilHyps = hyps
+      , ilConcl = concl
+      , ilEq = case lemConcl lemma of
+          AEq _ a b -> Just (inst (cmpExpr a), inst (cmpExpr b))
+          _ -> Nothing
+      , ilMatched = plMatched pl
+      , ilUnmatched = map fst (unmatchedComponents pl)
+      }
+
+-- | Registers an instantiated lemma. A known one only has its ordering
+-- constraints merged; it must not be sent to the SMT solver again.
+registerInstantiated
+  :: Monad m => OCOps m oc -> InstKey -> InstLemma oc -> LemmaState oc
+  -> m (Registered, LemmaState oc)
+registerInstantiated ops key il st = case M.lookup key (lsInstantiated st) of
+  Nothing -> return
+    ( Fresh
+    , st { lsInstantiated = M.insert key il (lsInstantiated st)
+         , lsInstEqs = foldl (\m s -> M.insertWith (flip (++)) s [key] m) (lsInstEqs st)
+                         (maybe [] (\(a, b) -> L.nub [a, b]) (ilEq il)) } )
+  Just old -> do
+    (ms, ch) <- mergeMatched ops (ilMatched old) (ilMatched il)
+    return $ if ch
+      then (Weakened, st { lsInstantiated = M.insert key old { ilMatched = ms } (lsInstantiated st) })
+      else (Unchanged, st)
