@@ -1,4 +1,5 @@
 {-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE PatternGuards #-}
 
 -- | Lemmas with hypotheses and non-equational conclusions for REST.
 --
@@ -22,10 +23,15 @@ module Language.Fixpoint.Solver.Lemmas
   , isComponent
   , isEquality
   , lemmaFromExpr
+  , exprComponents
+  , atomToExpr
+  , bodyToExpr
+  , uncoveredVars
   ) where
 
+import qualified Data.HashSet as S
 import           GHC.Generics (Generic)
-import           Text.PrettyPrint (text)
+import           Text.PrettyPrint (text, ($+$), (<+>))
 import           Language.Fixpoint.Types hiding (simplify)
 
 -- | Whether a candidate occurs where it is assumed to be true or false.
@@ -130,6 +136,42 @@ lemmaFromExpr vs = conclusions []
         isIff _      = False
         side s x
           | isComponent x = Right (Component (ComponentPath lc st s) x)
-          | otherwise     = Left (badLemma e (show s ++ " of an equality is not a component"))
+          | otherwise     = Left (badSide s x e)
 
-    badLemma e msg = err dummySpan (text ("Unsupported lemma: " ++ msg ++ ": " ++ show e))
+    badSide s x e = err dummySpan $
+      text ("the " ++ sideName s ++ " side of an equality is not a component: ") <+> pprint x
+      $+$ text "in the equality" <+> pprint e
+    sideName RightSide = "right"
+    sideName _         = "left"
+
+-- | The components of a lemma body: the expressions at the leaves of the
+-- grammar. Equality sides are returned even if they are not components.
+exprComponents :: Expr -> [Expr]
+exprComponents e = case e of
+  PImp a b -> exprComponents a ++ exprComponents b
+  PAnd es  -> concatMap exprComponents es
+  _ | Just (a, b) <- isEquality e -> [a, b]
+  _        -> [e]
+
+-- | Quantified variables that cannot be instantiated by matching components.
+-- Bare-variable components are not matchable, so the variables of the other
+-- components must cover all the quantified variables. Each result says
+-- whether the variable occurs in some bare-variable component.
+uncoveredVars :: [Symbol] -> [Expr] -> [(Symbol, Bool)]
+uncoveredVars vs es =
+  [ (v, v `elem` bareVars) | v <- vs, not (S.member v matchableVars) ]
+  where
+    comps         = concatMap exprComponents es
+    isBare c      = case dropECst c of { EVar _ -> True; _ -> False }
+    bareVars      = [ v | c <- comps, isBare c, EVar v <- [dropECst c] ]
+    matchableVars = S.unions [ syms c | c <- comps, not (isBare c) ]
+
+atomToExpr :: Atom -> Expr
+atomToExpr (AEq EqEq a b)  = PAtom Eq (cmpExpr a) (cmpExpr b)
+atomToExpr (AEq EqIff a b) = PIff (cmpExpr a) (cmpExpr b)
+atomToExpr (AComp c)       = cmpExpr c
+
+bodyToExpr :: Body -> Expr
+bodyToExpr (BImp a b) = PImp (bodyToExpr a) (bodyToExpr b)
+bodyToExpr (BAnd xs)  = PAnd (map bodyToExpr xs)
+bodyToExpr (BAtom a)  = atomToExpr a
