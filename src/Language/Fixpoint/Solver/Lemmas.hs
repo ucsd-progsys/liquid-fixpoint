@@ -48,12 +48,14 @@ module Language.Fixpoint.Solver.Lemmas
   , registerPending
   , mkInstLemma
   , registerInstantiated
+  , Emission(..)
+  , addCandidate
   ) where
 
 import           Language.Fixpoint.Solver.Polarity (Polarity(..))
 import           Language.Fixpoint.Solver.Rewrite (matchPartial)
 import qualified Data.HashSet as S
-import           Control.Monad (zipWithM)
+import           Control.Monad (foldM, zipWithM)
 import           Data.Hashable (Hashable)
 import qualified Data.HashMap.Strict as M
 import qualified Data.List as L
@@ -460,3 +462,40 @@ registerInstantiated ops key il st = case M.lookup key (lsInstantiated st) of
     return $ if ch
       then (Weakened, st { lsInstantiated = M.insert key old { ilMatched = ms } (lsInstantiated st) })
       else (Unchanged, st)
+
+-- | A newly instantiated lemma, to be sent to the SMT solver.
+data Emission oc = Emission InstKey (InstLemma oc)
+
+-- | Matches a candidate against the pending lemmas that have a component
+-- it can match, registers the resulting pending lemmas (keeping the
+-- originals) and retries the candidate against each new one, since a
+-- candidate may match several components of a lemma. Lemmas that bind all
+-- their variables are instantiated; the fresh ones are returned.
+--
+-- Adding the same candidate again produces nothing new.
+addCandidate
+  :: Monad m => OCOps m oc -> Candidate oc -> LemmaState oc
+  -> m (LemmaState oc, [Emission oc])
+addCandidate ops cand st0 = case headKey [] (cdExpr cand) of
+  Nothing -> return (st0, [])
+  Just hk -> do
+    let st1 = st0 { lsCandInfo = M.insert (cdExpr cand, cdPol cand) (cdOC cand) (lsCandInfo st0) }
+        starts = [ (pl, c) | (pl, c) <- pendingFor hk (cdPol cand) st1 ]
+    foldM (\(st, es) (pl, c) -> extend pl c st es) (st1, []) starts
+  where
+    extend pl comp st es =
+      case matchPartial (map fst (lemVars (plLemma pl))) (plSubst pl) (cmpExpr comp) (cdExpr cand) of
+        Nothing -> return (st, es)
+        Just su -> do
+          let pl' = normalizePending pl { plSubst = su, plMatched = (comp, cand) : plMatched pl }
+          case mkInstLemma pl' of
+            Just (k, il) -> do
+              (r, st') <- registerInstantiated ops k il st
+              return (st', if r == Fresh then es ++ [Emission k il] else es)
+            Nothing -> do
+              (r, st') <- registerPending ops pl' st
+              if r == Unchanged then return (st', es) else do
+                let cur = M.lookupDefault pl' (pendingKey pl') (lsPendingSeen st')
+                foldM (\(s, e) (c, req) ->
+                         if admits req (cdPol cand) then extend cur c s e else return (s, e))
+                      (st', es) (unmatchedComponents cur)
