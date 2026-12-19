@@ -11,6 +11,7 @@ import Language.Fixpoint.Types
 import Language.Fixpoint.Parse (autoRewriteP, doParse')
 import Test.Tasty
 import Test.Tasty.HUnit
+import Control.Monad (foldM)
 
 x, y, z :: Expr
 x = EVar "x"
@@ -36,7 +37,7 @@ concls :: Maybe [Lemma] -> Maybe [Atom]
 concls = fmap (map lemConcl)
 
 tests :: TestTree
-tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests, subExprTests, candidateTests, matchPartialTests, initialPendingTests, lemmaStateTests]
+tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests, subExprTests, candidateTests, matchPartialTests, initialPendingTests, lemmaStateTests, addCandidateTests]
 
 lemmaParsingTests :: TestTree
 lemmaParsingTests = testGroup "Parsing"
@@ -276,3 +277,39 @@ firstPending :: Lemma -> Candidate oc -> PendingLemma oc
 firstPending l c = case initialPending l c of
   (pl:_) -> pl
   []     -> error "no pending lemma"
+
+addCandidateTests :: TestTree
+addCandidateTests = testGroup "addCandidate"
+  [ testCase "all arrival orders give the same emission" $ do
+      let l = mkL [p x, EApp (EVar "q") y] (PAtom Lt x y)
+          cs = [Candidate (p z) Neg (0 :: Int), Candidate (EApp (EVar "q") x) Neg 0]
+          run order = do
+            (_, es) <- foldM (\(st, acc) c -> do (st', e) <- addCandidate ops c st
+                                                 return (st', acc ++ e))
+                             (newLemmaState [l], []) order
+            return [ (ilHyps il, ilConcl il) | Emission _ il <- es ]
+      a <- run cs
+      b <- run (reverse cs)
+      length a @?= 1
+      a @?= b
+  , testCase "one candidate matching both sides of an equality" $ do
+      let l = mkL [] (PAtom Eq (f x) (f y))
+      (_, es) <- addCandidate ops (Candidate (f z) Pos (0 :: Int)) (newLemmaState [l])
+      [ ilConcl il | Emission _ il <- es ] @?= [PAtom Eq (f z) (f z)]
+  , testCase "adding a candidate twice changes nothing" $ do
+      let l = mkL [p x] (PAtom Lt x y)
+          c = Candidate (p z) Neg (0 :: Int)
+      (st1, _) <- addCandidate ops c (newLemmaState [l])
+      (st2, es) <- addCandidate ops c st1
+      length es @?= 0
+      M.size (lsPendingSeen st2) @?= M.size (lsPendingSeen st1)
+  , testCase "pending count is reported" $ do
+      (st, _) <- addCandidate ops (Candidate (p z) Neg (0 :: Int)) (newLemmaState [mkL [p x] (PAtom Lt x y)])
+      lsMaxPending st @?= 2
+  ]
+  where
+    mkL hs c = case lemmaFromExpr vs (foldr PImp c hs) of
+      Right [l] -> l
+      _         -> error "lemma"
+    ops :: OCOps IO Int
+    ops = OCOps (\a b -> return (a <= b)) (\a b -> return (max a b))
