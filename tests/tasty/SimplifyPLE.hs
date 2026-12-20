@@ -47,5 +47,6 @@ simplify' = PLE.simplify emptyKnowledge emptyICtx
           icExVars = [],
           icGoalVars = [],
           icNodeVars = [],
-          icNodeRepl = []
+          icNodeRepl = [],
+          icEmitted = mempty
         }

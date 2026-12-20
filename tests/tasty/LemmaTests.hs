@@ -162,6 +162,7 @@ candidateTests = testGroup "getCandidates"
       , icGoalVars = []
       , icNodeVars = []
       , icNodeRepl = []
+      , icEmitted = mempty
       }
 
 matchPartialTests :: TestTree

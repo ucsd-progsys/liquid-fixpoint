@@ -278,6 +278,7 @@ pleTrie t env = do
       , icGoalVars     = []
       , icNodeVars     = []
       , icNodeRepl     = []
+      , icEmitted      = mempty
       }
 
 loopT
@@ -380,8 +381,10 @@ ple1 ie@InstEnv{..} ictx i cids acc = do
                    S.difference (icEquals ictx') (icEquals ictx) -- new equalities only
       exVarNames = S.fromList $ map fst $ icExVars ictx
       mentionsExVars = any (`S.member` exVarNames) . S.toList . exprSymbolsSet
+      emitted = (if S.null goalVarNames then id else filter (S.null . S.intersection goalVarNames . exprSymbolsSet)) $
+                  S.toList $ S.difference (icEmitted ictx') (icEmitted ictx) -- instantiated lemmas
       (hoisted, kept) = L.partition mentionsExVars $ filter (/= PTrue) $
-                          map equalitiesPred $ S.toList exported
+                          map equalitiesPred (S.toList exported) ++ emitted
       newEqs = S.toList $ S.union (icInitialLHSs ictx) $ S.fromList kept  -- original predicates and unfoldings
       binders = case i of
         Just bid | not (null hoisted) || not (null (icNodeVars ictx)) ->
@@ -429,11 +432,14 @@ evalToSMT msg cfg ctx bs (e1,e2) = toSMT ("evalToSMT:" ++ msg) cfg ctx bs (EEq e
 -- >       or the environment becomes inconsistent
 --
 evalCandsLoop :: Config -> ICtx -> Knowledge -> EvalST ICtx
-evalCandsLoop cfg ictx0 γ = go ictx0 0
+evalCandsLoop cfg ictx0 γ = go ictx0 (Lemmas.newLemmaState lemmas) 0
   where
-    go :: ICtx -> Int -> EvalST ICtx
-    go ictx _ | null (icCands ictx) = return ictx
-    go ictx i = do
+    lemmas = autoRewriteLemmas (getAutoRws γ (icSubcId ictx0))
+
+    go :: ICtx -> Lemmas.LemmaState () -> Int -> EvalST ICtx
+    go ictx _ _ | null (icCands ictx) = return ictx
+    go ictx0' lst0 i = do
+      (lst, ictx) <- feedLemmas lst0 ictx0'
       inconsistentEnv <- testForInconsistentEnvironment
       if inconsistentEnv
         then return ictx
@@ -454,8 +460,28 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
                         { icEquals = S.union (icEquals ictx) unknownEqs
                         , icAssms  = S.filter (not . isTautoPred) eqsSMT
                         }
-                  go (ictx'' { icCands = rebuildCands candList candss }) (i + 1)
+                  go (ictx'' { icCands = rebuildCands candList candss }) lst (i + 1)
 
+
+    -- Matches the candidates against the lemmas with hypotheses or
+    -- non-equational conclusions and asserts the new instantiations.
+    feedLemmas lst ictx
+      | null lemmas = return (lst, ictx)
+      | otherwise = do
+          ctx' <- gets evKCtx
+          exVars <- gets evExVars
+          let cands = [ Lemmas.Candidate e p () | (e, p, _) <- getCandidates ictx ]
+          (lst', es) <- foldM (\(s, acc) c -> do (s', e) <- Lemmas.addCandidate trivialOCOps c s
+                                                 return (s', acc ++ e))
+                              (lst, []) cands
+          let fs = S.fromList [ emittedFormula il | Lemmas.Emission _ il <- es ]
+              smtFs = S.map (toSMT "lemma" cfg ctx' exVars) fs
+          return ( lst'
+                 , ictx { icAssms   = S.union (icAssms ictx) (S.filter (not . isTautoPred) smtFs)
+                        , icEmitted = S.union (icEmitted ictx) fs } )
+
+    trivialOCOps :: Lemmas.OCOps (StateT EvalEnv IO) ()
+    trivialOCOps = Lemmas.OCOps (\_ _ -> return True) (\_ _ -> return ())
     testForInconsistentEnvironment :: EvalST Bool
     testForInconsistentEnvironment =
       knPredsEvalST γ PFalse
@@ -609,6 +635,7 @@ data ICtx    = ICtx
   , icNodeVars :: ExScope                            -- ^ Existential variables introduced at the current node
   , icNodeRepl :: [(BindId, Expr)]                   -- ^ Bindings of the current node with existentials,
                                                      -- with the existentials hoisted out (declared as bindings) and the new predicates
+  , icEmitted :: S.HashSet Expr                      -- ^ Instantiated lemmas with hypotheses or non-equational conclusions
   }
 
 -- | The binders PLE adds below a node of the trie to stand for the existentials
@@ -1958,3 +1985,19 @@ getCandidates ictx =
   , sub <- subExprsPol p top
   ]
 
+-- | The lemmas of the rewrites that the lemma engine handles: those with
+-- hypotheses or a conclusion that is not an equality. Plain equalities are
+-- handled by 'evalREST' directly.
+autoRewriteLemmas :: [AutoRewrite] -> [Lemmas.Lemma]
+autoRewriteLemmas ars =
+  [ l
+  | ar <- ars
+  , not (null (arHyps ar)) || Mb.isNothing (Lemmas.isEquality (arConcl ar))
+  , let vs = [ (s, sort) | RR sort (Reft (s, _)) <- arArgs ar ]
+  , Right ls <- [Lemmas.lemmaFromExpr vs (foldr PImp (arConcl ar) (arHyps ar))]
+  , l <- ls
+  ]
+
+-- | The implication @(H0 => ... => C)[s]@ of an instantiated lemma.
+emittedFormula :: Lemmas.InstLemma oc -> Expr
+emittedFormula il = foldr PImp (Lemmas.ilConcl il) (Lemmas.ilHyps il)
