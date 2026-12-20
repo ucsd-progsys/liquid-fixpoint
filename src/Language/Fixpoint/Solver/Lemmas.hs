@@ -56,7 +56,8 @@ module Language.Fixpoint.Solver.Lemmas
 import           Language.Fixpoint.Solver.Polarity (Polarity(..))
 import           Language.Fixpoint.Solver.Rewrite (matchPartial)
 import qualified Data.HashSet as S
-import           Control.Monad (foldM, join, zipWithM)
+import           Control.Monad (foldM, zipWithM)
+import           Data.Maybe (fromMaybe)
 import           Data.Hashable (Hashable)
 import qualified Data.HashMap.Strict as M
 import qualified Data.List as L
@@ -220,30 +221,30 @@ data PendingLemma oc = PendingLemma
   }
 
 -- | The components of a lemma with the polarity a candidate must have to be
--- matched against them. @Nothing@ means any polarity (equality sides in the
+-- matched against them. @Both@ means any polarity (equality sides in the
 -- conclusion, as equalities are bidirectional).
 --
 -- Hypotheses are @Neg@, flipped under the antecedent of a nested implication.
-lemmaComponents :: Lemma -> [(Component, Maybe Polarity)]
+lemmaComponents :: Lemma -> [(Component, Polarity)]
 lemmaComponents (Lemma _ hyps concl) =
-  concatMap (bodyComps Neg) hyps ++ atomComps Nothing Pos concl
+  concatMap (bodyComps Neg) hyps ++ atomComps Both Pos concl
   where
     bodyComps pol b = case b of
       BImp a c -> bodyComps (flipPol pol) a ++ bodyComps pol c
       BAnd xs  -> concatMap (bodyComps pol) xs
-      BAtom a  -> atomComps (Just pol) pol a
+      BAtom a  -> atomComps pol pol a
     atomComps eqPol pol a = case a of
       AEq _ l r -> [(l, eqPol), (r, eqPol)]
-      AComp c   -> [(c, Just pol)]
+      AComp c   -> [(c, pol)]
     flipPol Pos = Neg
     flipPol _   = Pos
 
 -- | Whether a candidate of the given polarity can match a component that
 -- requires the given polarity.
-admits :: Maybe Polarity -> Polarity -> Bool
-admits Nothing _         = True
-admits _       Both      = True
-admits (Just p) q        = p == q
+admits :: Polarity -> Polarity -> Bool
+admits Both _  = True
+admits _    Both = True
+admits p    q    = p == q
 
 -- | The pending lemmas obtained by matching the candidate against one
 -- component of the lemma, starting from the empty substitution.
@@ -366,7 +367,7 @@ data LemmaState oc = LemmaState
   , lsMaxPending   :: Int
   }
 
-unmatchedComponents :: PendingLemma oc -> [(Component, Maybe Polarity)]
+unmatchedComponents :: PendingLemma oc -> [(Component, Polarity)]
 unmatchedComponents pl =
   [ cp | cp@(c, _) <- lemmaComponents (plLemma pl)
        , cmpPath c `notElem` map (cmpPath . fst) (plMatched pl)
@@ -513,9 +514,9 @@ addCandidate ops cand st0 = case headKey [] (cdExpr cand) of
 -- Each lemma component @c@ has a /requirement/ @req(c)@ (see
 -- 'lemmaComponents'): the polarity a candidate must have to match it.
 --
--- * hypotheses require @Just Neg@, since they are assumptions of the lemma;
--- * the conclusion requires @Just Pos@, since it is what the lemma proves;
--- * the sides of an equality in the conclusion require @Nothing@, since
+-- * hypotheses require @Neg@, since they are assumptions of the lemma;
+-- * the conclusion requires @Pos@, since it is what the lemma proves;
+-- * the sides of an equality in the conclusion require @Both@, since
 --   equalities can be used in either direction.
 --
 -- For example, with the lemma @H => C@:
@@ -536,7 +537,7 @@ newCandidates pl inst =
     [ (inst (cmpExpr u), polFor ru rm (cdPol cd))
     | (u, ru) <- unmatchedComponents pl
     , (m, cd) <- plMatched pl
-    , let rm = join (lookup (cmpPath m) reqs)
+    , let rm = fromMaybe Both (lookup (cmpPath m) reqs)
     ]
   where
     -- What polarity a candidate must have to match each component of the lemma.
@@ -548,14 +549,14 @@ newCandidates pl inst =
     polFor ru rm mpol = case (ru, rm) of
       -- both are sides of the equality in the conclusion: the other side
       -- keeps the polarity of the matched one
-      (Nothing, Nothing) -> mpol
+      (Both, Both) -> mpol
       -- a hypothesis was matched and @u@ is a side of the equality in the
       -- conclusion, which can be used in either direction
-      (Nothing, Just _)  -> Both
+      (Both, _)    -> Both
       -- a side of the equality in the conclusion was matched and @u@ is a
       -- hypothesis, which becomes a side condition to prove
-      (Just _, Nothing)  -> Pos
-      (Just a, Just b)
+      (_, Both)    -> Pos
+      (a, b)
           -- equal requirements: either both components are hypotheses or there
           -- is a conclusion and a nested implication antecedent.
           -- the polarity of candidate @u@ is the opposite of the polarity of the
