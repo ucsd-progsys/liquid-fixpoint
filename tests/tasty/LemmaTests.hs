@@ -141,13 +141,13 @@ candidateTests = testGroup "getCandidates"
           ictx = emptyICtx
             { icCands = M.fromList [(goal, Pos), (hyp, Neg)]
             }
-      in  [ (e, o) | (e, o, _) <- getCandidates ictx ] @?=
+      in  [ (e, o) | (e, o, _) <- getCandidates (icCands ictx) ] @?=
             sortedOn [(goal, Pos), (x, Pos), (hyp, Neg), (y, Neg)]
   , testCase "a candidate shared by several constraints is reported once per polarity" $
       let ictx = emptyICtx
             { icCands = M.fromList [(x, Lemmas.Both)]
             }
-      in  length (getCandidates ictx) @?= 2
+      in  length (getCandidates (icCands ictx)) @?= 2
   ]
   where
     sortedOn = id

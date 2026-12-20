@@ -470,7 +470,7 @@ evalCandsLoop cfg ictx0 γ = go ictx0 (Lemmas.newLemmaState lemmas) 0
       | otherwise = do
           ctx' <- gets evKCtx
           exVars <- gets evExVars
-          let cands = [ Lemmas.Candidate e p () | (e, p, _) <- getCandidates ictx ]
+          let cands = [ Lemmas.Candidate e p () | (e, p, _) <- getCandidates (icCands ictx) ]
           (lst', es) <- foldM (\(s, acc) c -> do (s', e) <- Lemmas.addCandidate trivialOCOps c s
                                                  return (s', acc ++ e))
                               (lst, []) cands
@@ -1977,10 +1977,10 @@ prenexExistentials = go
 -- | The subexpressions of the candidates, with the polarity at which they
 -- occur. This is the input of the lemma engine; candidates are shared by all
 -- the constraints below the current node, and come from 'icCands'.
-getCandidates :: ICtx -> [PolSubExpr]
-getCandidates ictx =
+getCandidates :: M.HashMap Expr Polarity -> [PolSubExpr]
+getCandidates cands =
   [ sub
-  | (top, pol) <- M.toList $ icCands ictx
+  | (top, pol) <- M.toList cands
   , p <- case pol of { Lemmas.Both -> [Pos, Neg]; _ -> [pol] }
   , sub <- subExprsPol p top
   ]
