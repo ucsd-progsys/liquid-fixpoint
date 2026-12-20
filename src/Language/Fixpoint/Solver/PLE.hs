@@ -57,7 +57,7 @@ import Language.REST.ExploredTerms as ExploredTerms
 import Language.REST.RuntimeTerm as RT
 import Language.REST.SMT (withZ3, SolverHandle)
 
-import           Control.Monad (filterM, foldM, forM_, when, replicateM, zipWithM)
+import           Control.Monad (filterM, foldM, forM, forM_, when, replicateM, zipWithM)
 import           Control.Monad.State
 import           Control.Monad.Trans.Maybe
 import           Data.Bifunctor (second)
@@ -263,6 +263,7 @@ pleTrie t env = loopT env ctx0 diff0 Nothing res0 t
       , icLocalRewritesFlag  = localRewrites  $ ieCfg env
       , icFreshExistentialCounter = 0
       , icInitialLHSs  = mempty
+      , icEmitted      = mempty
       }
 
 loopT
@@ -357,6 +358,7 @@ ple1 ie@InstEnv{..} ictx i cids res = do
       newEqs =
         reconstructExistentials
           (M.intersectionWith S.union (icInitialLHSs ictx) $         -- add original predicates
+           M.unionWith S.union (M.unionWith S.difference (icEmitted ictx') (icEmitted ictx)) $ -- instantiated lemmas
            M.map (S.map equalitiesPred) $                            -- construct equalities
            M.unionWith S.union pendings $                            -- pending unfoldings if any
            M.unionWith S.difference (icEquals ictx') (icEquals ictx) -- new equalities only
@@ -388,11 +390,14 @@ evalToSMT msg cfg ctx bs (e1,e2) = toSMT ("evalToSMT:" ++ msg) cfg ctx bs (EEq e
 -- >       or the environment becomes inconsistent
 --
 evalCandsLoop :: Config -> ICtx -> Knowledge -> EvalST ICtx
-evalCandsLoop cfg ictx0 γ = go ictx0 0
+evalCandsLoop cfg ictx0 γ = go ictx0 mempty 0
   where
-    go :: ICtx -> Int -> EvalST ICtx
-    go ictx _ | all null (icCands ictx) = return ictx
-    go ictx i = do
+    lemmas = autoRewriteLemmas (getAutoRws γ (icSubcId ictx0))
+
+    go :: ICtx -> M.HashMap ExScope (Lemmas.LemmaState ()) -> Int -> EvalST ICtx
+    go ictx _ _ | all null (icCands ictx) = return ictx
+    go ictx0' lsts0 i = do
+      (lsts, ictx) <- feedLemmas lsts0 ictx0'
       inconsistentEnv <- testForInconsistentEnvironment
       if inconsistentEnv
         then return ictx
@@ -417,8 +422,32 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
                         { icEquals = M.unionWith S.union (icEquals ictx) unknownEqs
                         , icAssms  = S.filter (not . isTautoPred) eqsSMT
                         }
-                  go (ictx'' { icCands = M.fromList $ zip scopes (zipWith rebuildCands candList candss) }) (i + 1)
+                  go (ictx'' { icCands = M.fromList $ zip scopes (zipWith rebuildCands candList candss) }) lsts (i + 1)
 
+
+    -- Matches the candidates against the lemmas with hypotheses or
+    -- non-equational conclusions and asserts the new instantiations.
+    feedLemmas lsts ictx
+      | null lemmas = return (lsts, ictx)
+      | otherwise = do
+          ctx' <- gets evKCtx
+          results <- forM (M.keys (icCands ictx)) $ \scope -> do
+            let st0 = M.lookupDefault (Lemmas.newLemmaState lemmas) scope lsts
+                cands = [ Lemmas.Candidate e p () | (e, p, _) <- getCandidates ictx scope ]
+            (st, es) <- foldM (\(s, acc) c -> do (s', e) <- Lemmas.addCandidate trivialOCOps c s
+                                                 return (s', acc ++ e))
+                              (st0, []) cands
+            let fs = [ emittedFormula il | Lemmas.Emission _ il <- es ]
+            return (scope, st, S.fromList fs)
+          let lsts' = M.fromList [ (s, st) | (s, st, _) <- results ]
+              newFs = M.fromList [ (s, fs) | (s, _, fs) <- results, not (S.null fs) ]
+              smtFs = S.unions [ S.map (toSMT "lemma" cfg ctx' s) fs | (s, fs) <- M.toList newFs ]
+          return ( lsts'
+                 , ictx { icAssms   = S.union (icAssms ictx) (S.filter (not . isTautoPred) smtFs)
+                        , icEmitted = M.unionWith S.union (icEmitted ictx) newFs } )
+
+    trivialOCOps :: Lemmas.OCOps (StateT EvalEnv IO) ()
+    trivialOCOps = Lemmas.OCOps (\_ _ -> return True) (\_ _ -> return ())
     testForInconsistentEnvironment :: EvalST Bool
     testForInconsistentEnvironment =
       knPredsEvalST γ PFalse
@@ -507,6 +536,8 @@ data ICtx    = ICtx
   , icLocalRewritesFlag  :: Bool                     -- ^ True if the local rewrites flag is turned on
   , icFreshExistentialCounter :: Int                 -- ^ Counter to generate fresh names for existentials
   , icInitialLHSs :: M.HashMap ExScope (S.HashSet Expr)
+  , icEmitted :: M.HashMap ExScope (S.HashSet Expr)
+                                                     -- ^ Instantiated lemmas with hypotheses or non-equational conclusions
                                                      -- ^ LHS candidates before any unfoldings
   }
 
@@ -1837,3 +1868,20 @@ getCandidates ictx scope =
   , p <- case pol of { Lemmas.Both -> [Pos, Neg]; _ -> [pol] }
   , sub <- subExprsPol p top
   ]
+
+-- | The lemmas of the rewrites that the lemma engine handles: those with
+-- hypotheses or a conclusion that is not an equality. Plain equalities are
+-- handled by 'evalREST' directly.
+autoRewriteLemmas :: [AutoRewrite] -> [Lemmas.Lemma]
+autoRewriteLemmas ars =
+  [ l
+  | ar <- ars
+  , not (null (arHyps ar)) || Mb.isNothing (Lemmas.isEquality (arConcl ar))
+  , let vs = [ (s, sort) | RR sort (Reft (s, _)) <- arArgs ar ]
+  , Right ls <- [Lemmas.lemmaFromExpr vs (foldr PImp (arConcl ar) (arHyps ar))]
+  , l <- ls
+  ]
+
+-- | The implication @(H0 => ... => C)[s]@ of an instantiated lemma.
+emittedFormula :: Lemmas.InstLemma oc -> Expr
+emittedFormula il = foldr PImp (Lemmas.ilConcl il) (Lemmas.ilHyps il)
