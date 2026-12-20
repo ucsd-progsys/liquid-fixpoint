@@ -438,13 +438,16 @@ evalCandsLoop cfg ictx0 γ = go ictx0 mempty 0
                                                  return (s', acc ++ e))
                               (st0, []) cands
             let fs = [ emittedFormula il | Lemmas.Emission _ il <- es ]
-            return (scope, st, S.fromList fs)
-          let lsts' = M.fromList [ (s, st) | (s, st, _) <- results ]
-              newFs = M.fromList [ (s, fs) | (s, _, fs) <- results, not (S.null fs) ]
+            let new = M.fromListWith (<>) [ c | Lemmas.Emission _ il <- es, c <- Lemmas.ilNewCands il ]
+            return (scope, st, S.fromList fs, new)
+          let lsts' = M.fromList [ (s, st) | (s, st, _, _) <- results ]
+              newFs = M.fromList [ (s, fs) | (s, _, fs, _) <- results, not (S.null fs) ]
+              newCands = M.fromList [ (s, c) | (s, _, _, c) <- results, not (M.null c) ]
               smtFs = S.unions [ S.map (toSMT "lemma" cfg ctx' s) fs | (s, fs) <- M.toList newFs ]
           return ( lsts'
                  , ictx { icAssms   = S.union (icAssms ictx) (S.filter (not . isTautoPred) smtFs)
-                        , icEmitted = M.unionWith S.union (icEmitted ictx) newFs } )
+                        , icEmitted = M.unionWith S.union (icEmitted ictx) newFs
+                        , icCands   = M.unionWith (M.unionWith (<>)) (icCands ictx) newCands } )
 
     trivialOCOps :: Lemmas.OCOps (StateT EvalEnv IO) ()
     trivialOCOps = Lemmas.OCOps (\_ _ -> return True) (\_ _ -> return ())

@@ -12,6 +12,7 @@ import Language.Fixpoint.Parse (autoRewriteP, doParse')
 import Test.Tasty
 import Test.Tasty.HUnit
 import Control.Monad (foldM)
+import qualified Data.List as L
 
 x, y, z :: Expr
 x = EVar "x"
@@ -37,7 +38,19 @@ concls :: Maybe [Lemma] -> Maybe [Atom]
 concls = fmap (map lemConcl)
 
 tests :: TestTree
-tests = testGroup "Lemmas" [lemmaParsingTests, autoRewriteTests, coverageTests, subExprTests, candidateTests, matchPartialTests, initialPendingTests, lemmaStateTests, addCandidateTests]
+tests =
+    testGroup "Lemmas"
+      [ lemmaParsingTests
+      , autoRewriteTests
+      , coverageTests
+      , subExprTests
+      , candidateTests
+      , matchPartialTests
+      , initialPendingTests
+      , lemmaStateTests
+      , addCandidateTests
+      , newCandidatesTests
+      ]
 
 lemmaParsingTests :: TestTree
 lemmaParsingTests = testGroup "Parsing"
@@ -313,3 +326,40 @@ addCandidateTests = testGroup "addCandidate"
       _         -> error "lemma"
     ops :: OCOps IO Int
     ops = OCOps (\a b -> return (a <= b)) (\a b -> return (max a b))
+
+newCandidatesTests :: TestTree
+newCandidatesTests = testGroup "newCandidates"
+  [ testCase "goal matching the conclusion: hypotheses are goals" $
+      sortPairs (cands (lemma [p x, q y] (PAtom Lt x y)) (PAtom Lt z z) Pos)
+        @?= sortPairs [(p z, Pos), (q z, Pos)]
+  , testCase "assumption matching a hypothesis: conclusion derived, other hypothesis goal" $
+      sortPairs (cands (lemma [p x, q y] (PAtom Lt x y)) (p z) Neg)
+        @?= sortPairs [(PAtom Lt z y, Neg), (q y, Pos)]
+  , testCase "equality conclusion matched: hypotheses are goals, other side keeps polarity" $
+      sortPairs (cands (lemma [p x] (PAtom Eq (f x) (g x))) (f z) Neg)
+        @?= sortPairs [(g z, Neg), (p z, Pos)]
+  , testCase "hypothesis matched, equality conclusion sides are Both" $
+      sortPairs (cands (lemma [p x] (PAtom Eq (f x) (g x))) (p z) Neg)
+        @?= sortPairs [(f z, Both), (g z, Both)]
+  , testCase "backward use: goal on the conclusion makes the hypotheses goals" $
+      sortPairs (cands (lemma [mem x m0, sub m0 m1] (mem x m1)) (mem z m2) Pos)
+        @?= sortPairs [(mem z (EVar "m0"), Pos), (sub (EVar "m0") m2, Pos)]
+  ]
+  where
+    q e = EApp (EVar "q") e
+    g e = EApp (EVar "g") e
+    mem a b = EApp (EApp (EVar "mem") a) b
+    sub a b = EApp (EApp (EVar "sub") a) b
+    m0 = EVar "m0"
+    m1 = EVar "m1"
+    m2 = EVar "m2"
+    lemma hs c = case lemmaFromExpr vs' (foldr PImp c hs) of
+      Right [l] -> l
+      _         -> error "lemma did not parse into exactly one lemma"
+    vs' = [(s, intSort) | s <- ["x", "y", "m0", "m1"]]
+    sortPairs = L.sortOn show
+    cands l e pol =
+      let pl = case initialPending l (Candidate e pol ()) of
+                 (pl':_) -> pl'
+                 []      -> error "no match"
+      in  newCandidates pl (subst (plSubst pl))
