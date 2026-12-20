@@ -431,9 +431,9 @@ evalCandsLoop cfg ictx0 γ = go ictx0 mempty 0
       | null lemmas = return (lsts, ictx)
       | otherwise = do
           ctx' <- gets evKCtx
-          results <- forM (M.keys (icCands ictx)) $ \scope -> do
+          results <- forM (M.toList (icCands ictx)) $ \(scope, scopeCands) -> do
             let st0 = M.lookupDefault (Lemmas.newLemmaState lemmas) scope lsts
-                cands = [ Lemmas.Candidate e p () | (e, p, _) <- getCandidates ictx scope ]
+                cands = [ Lemmas.Candidate e p () | (e, p, _) <- getCandidates scopeCands ]
             (st, es) <- foldM (\(s, acc) c -> do (s', e) <- Lemmas.addCandidate trivialOCOps c s
                                                  return (s', acc ++ e))
                               (st0, []) cands
@@ -1861,10 +1861,10 @@ reconstructExistentials m = [ pExist s (pAndNoDedup $ S.toList es) | (s, es) <- 
 -- | The subexpressions of the candidates of a scope, with the polarity at
 -- which they occur. This is the input of the lemma engine; candidates are
 -- shared by all the constraints of the scope, and come from 'icCands'.
-getCandidates :: ICtx -> ExScope -> [PolSubExpr]
-getCandidates ictx scope =
+getCandidates :: M.HashMap Expr Polarity -> [PolSubExpr]
+getCandidates cands =
   [ sub
-  | (top, pol) <- M.toList $ M.lookupDefault mempty scope (icCands ictx)
+  | (top, pol) <- M.toList cands
   , p <- case pol of { Lemmas.Both -> [Pos, Neg]; _ -> [pol] }
   , sub <- subExprsPol p top
   ]
