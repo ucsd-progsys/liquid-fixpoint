@@ -171,7 +171,7 @@ candidateTests = testGroup "getCandidates"
       , icSubcId = Nothing, icANFs = [], icLRWs = mempty
       , icEtaBetaFlag = False, icExtensionalityFlag = False
       , icLocalRewritesFlag = False, icBindIds = mempty
-      , icFreshExistentialCounter = 0, icInitialLHSs = mempty, icEmitted = mempty
+      , icFreshExistentialCounter = 0, icInitialLHSs = mempty, icEmitted = mempty, icInstEqs = mempty
       }
 
 matchPartialTests :: TestTree

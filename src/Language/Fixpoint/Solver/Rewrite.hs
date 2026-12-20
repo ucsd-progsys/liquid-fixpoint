@@ -6,6 +6,9 @@
 
 module Language.Fixpoint.Solver.Rewrite
   ( getRewrite
+  , getInstRewrite
+  , InstEq(..)
+  , InstRewrite(..)
   , subExprs
   , subExprsPol
   , PolSubExpr
@@ -159,6 +162,49 @@ getRewrite aoc rwArgs c subE rw@(AutoRewrite args hyps _) =
     checkArgValidity su (RR _ (Reft (_s, e))) = do
       valid <- MaybeT $ Just <$> isRWValid rwArgs (subst su e)
       guard valid
+
+-- | An instantiated equality lemma: @lhs == rhs@ provided the hypotheses
+-- hold. Both directions are rewrites.
+data InstEq = InstEq
+  { ieLhs  :: Expr
+  , ieRhs  :: Expr
+  , ieHyps :: [Expr]
+  }
+  deriving (Eq, Show, Generic, Hashable)
+
+-- | The outcome of trying to rewrite a subexpression with an 'InstEq'.
+data InstRewrite oc
+  = NoInstRewrite      -- ^ the subexpression is not a side of the equality
+  | BlockedByHyps      -- ^ it is, but some hypothesis is not valid (yet)
+  | InstRewritten Expr oc
+
+-- | Rewrites a subexpression to the other side of an instantiated equality
+-- when it is one of the sides and all the hypotheses are valid.
+--
+-- A rewrite that was skipped because of a hypothesis is reported as
+-- 'BlockedByHyps', so callers can retry it later.
+getInstRewrite ::
+     OCAlgebra oc Expr IO
+  -> RewriteArgs
+  -> oc
+  -> Expr
+  -> InstEq
+  -> SmtM (InstRewrite oc)
+getInstRewrite aoc rwArgs c subE (InstEq l r hs)
+  | subE == l && l /= r = go r
+  | subE == r && l /= r = go l
+  | otherwise           = return NoInstRewrite
+  where
+    go other = do
+      valid <- allM (isRWValid rwArgs) hs
+      if not valid then return BlockedByHyps else do
+        c' <- case rwTerminationOpts rwArgs of
+          RWTerminationCheckEnabled  -> liftIO $ refine aoc c subE other
+          RWTerminationCheckDisabled -> return c
+        return (InstRewritten other c')
+    allM _ []     = return True
+    allM p (x:xs) = p x >>= \b -> if b then allM p xs else return False
+
 
 -- | A subexpression with the polarity it occurs in, and a function that
 -- rebuilds its context.
