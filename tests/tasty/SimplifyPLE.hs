@@ -45,4 +45,5 @@ simplify' = PLE.simplify emptyKnowledge emptyICtx
           icFreshExistentialCounter = 0,
           icInitialLHSs = mempty,
           icEmitted = mempty
+        , icInstEqs = mempty
         }
