@@ -49,4 +49,5 @@ simplify' = PLE.simplify emptyKnowledge emptyICtx
           icNodeVars = [],
           icNodeRepl = [],
           icEmitted = mempty
+        , icInstEqs = mempty
         }

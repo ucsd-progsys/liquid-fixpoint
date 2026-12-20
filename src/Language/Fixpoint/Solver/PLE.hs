@@ -279,6 +279,7 @@ pleTrie t env = do
       , icNodeVars     = []
       , icNodeRepl     = []
       , icEmitted      = mempty
+      , icInstEqs      = mempty
       }
 
 loopT
@@ -476,10 +477,12 @@ evalCandsLoop cfg ictx0 γ = go ictx0 (Lemmas.newLemmaState lemmas) 0
                               (lst, []) cands
           let fs = S.fromList [ emittedFormula il | Lemmas.Emission _ il <- es ]
               newCands = M.fromListWith (<>) [ c | Lemmas.Emission _ il <- es, c <- Lemmas.ilNewCands il ]
+              newInstEqs = S.fromList [ InstEq l r (Lemmas.ilHyps il) | Lemmas.Emission _ il <- es, Just (l, r) <- [Lemmas.ilEq il] ]
               smtFs = S.map (toSMT "lemma" cfg ctx' exVars) fs
           return ( lst'
                  , ictx { icAssms   = S.union (icAssms ictx) (S.filter (not . isTautoPred) smtFs)
                         , icEmitted = S.union (icEmitted ictx) fs
+                        , icInstEqs = S.union (icInstEqs ictx) newInstEqs
                         , icCands   = M.unionWith (<>) (icCands ictx) newCands } )
 
     trivialOCOps :: Lemmas.OCOps (StateT EvalEnv IO) ()
@@ -638,6 +641,7 @@ data ICtx    = ICtx
   , icNodeRepl :: [(BindId, Expr)]                   -- ^ Bindings of the current node with existentials,
                                                      -- with the existentials hoisted out (declared as bindings) and the new predicates
   , icEmitted :: S.HashSet Expr                      -- ^ Instantiated lemmas with hypotheses or non-equational conclusions
+  , icInstEqs :: S.HashSet InstEq                    -- ^ Instantiated equality lemmas, used as conditional rewrites by REST
   }
 
 -- | The binders PLE adds below a node of the trie to stand for the existentials
@@ -1105,7 +1109,7 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
       let (exprs, _) = last (path rp)
       se <- liftIO (shouldExploreTerm ebs exploredTerms exprs)
       if se then do
-        possibleRWs <- getRWs ebs rp
+        (possibleRWs, blockedByHyps) <- getRWs ebs rp
         rws <- notVisitedFirst exploredTerms <$>
                  filterM (liftIO . allowedRW ebs rp) possibleRWs
         oldEqualities <- gets evNewEqualities
@@ -1123,7 +1127,8 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
             eqnToAdd = [ (e1, simplify γ ctx e2) | ((e1, e2), _, _) <- rws ]
 
             explored' st =
-              if isExprRewritable e' && isExprRewritable exprs then
+              if blockedByHyps then explored st
+              else if isExprRewritable e' && isExprRewritable exprs then
                 Just $
                   ExploredTerms.insert
                     (Rewrite.convert exprs)
@@ -1204,10 +1209,13 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
     -- * A pair of the rewritten subexpression before and after the rewrite.
     -- * The expression resulting from applying the rewrite to @expr@.
     -- * The ordering constraints after the rewrite.
+    --
+    -- Also tells whether some rewrite by an instantiated lemma was skipped
+    -- because one of its hypotheses is not valid (yet).
     getRWs
       :: ExScope
       -> RESTParams OCType
-      -> EvalST [((Expr, Expr), Expr, OCType)]
+      -> EvalST ([((Expr, Expr), Expr, OCType)], Bool)
     getRWs ebs rparams = liftSMT $
       do
         let (lastExpr, termOrdering) = last (path rparams)
@@ -1224,6 +1232,7 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
                 (c rparams)
         if ok then do
           let autorws = getAutoRws γ (icSubcId ctx)
+              instEqs = S.toList (icInstEqs ctx)
               getRW (subE, toE) autorw = do
                 (subE', c') <-
                   Rewrite.getRewrite
@@ -1233,10 +1242,24 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
                     subE
                     autorw
                 pure  ((subE, subE'), toE subE', c')
+              getInstRW (subE, toE) ieq = do
+                r <- Rewrite.getInstRewrite
+                       (oc rparams)
+                       (rwArgs ebs)
+                       (c rparams)
+                       subE
+                       ieq
+                pure $ case r of
+                  Rewrite.InstRewritten subE' c' -> (Just ((subE, subE'), toE subE', c'), False)
+                  Rewrite.BlockedByHyps          -> (Nothing, True)
+                  Rewrite.NoInstRewrite          -> (Nothing, False)
           let getRWs' s  = Mb.catMaybes <$> mapM (runMaybeT . getRW s) autorws
-          concat <$> mapM getRWs' (subExprs lastExpr)
+              getInstRWs' s = unzip <$> mapM (getInstRW s) instEqs
+          rws <- concat <$> mapM getRWs' (subExprs lastExpr)
+          (instRws, blocked) <- unzip <$> mapM getInstRWs' (subExprs lastExpr)
+          return (rws ++ Mb.catMaybes (concat instRws), or (concat blocked))
         else
-          return []
+          return ([], False)
 
     addConst (e,e') = if isConstant (knDCs γ) e'
                       then ctx { icSimpl = M.insert e e' $ icSimpl ctx} else ctx
