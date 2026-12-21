@@ -44,19 +44,24 @@ module Language.Fixpoint.Solver.Lemmas
   , LemmaState(..)
   , Registered(..)
   , newLemmaState
+  , addLemmas
   , pendingFor
   , registerPending
   , mkInstLemma
   , registerInstantiated
   , Emission(..)
+  , Added
   , addCandidate
+  , addOne
+  , offerFromLemma
+  , subCandidates
   , newCandidates
   ) where
 
 import           Language.Fixpoint.Solver.Polarity (Polarity(..))
-import           Language.Fixpoint.Solver.Rewrite (matchPartial)
+import           Language.Fixpoint.Solver.Rewrite (matchPartial, subExprsPol)
 import qualified Data.HashSet as S
-import           Control.Monad (foldM, zipWithM)
+import           Control.Monad (foldM, forM, zipWithM)
 import           Data.Maybe (fromMaybe)
 import           Data.Hashable (Hashable)
 import qualified Data.HashMap.Strict as M
@@ -297,11 +302,14 @@ headKey vs e0 = case dropECst e0 of
       | otherwise   = HKApp f n
     appKey _ _ = HKOther
 
--- | The operations on ordering constraints needed to merge pending and
--- instantiated lemmas. They are monadic because @rest-rewrite@'s are.
+-- | The operations on ordering constraints needed to compute the constraints
+-- of lemmas and to merge those of pending and instantiated lemmas. They are
+-- monadic because @rest-rewrite@'s are.
 data OCOps m oc = OCOps
   { ocNotStronger :: oc -> oc -> m Bool  -- ^ @ocNotStronger a b@: a is weaker or equal than b
   , ocUnion       :: oc -> oc -> m oc
+  , ocRefine      :: oc -> Expr -> Expr -> m oc  -- ^ @ocRefine c t u@: @c@ strengthened to permit @t >= u@
+  , ocIsSat       :: oc -> m Bool
   }
 
 -- | The merged constraints: the weaker of the two, or their union if none is
@@ -379,6 +387,19 @@ newLemmaState ls = foldl add st0 [ PendingLemma l (Su mempty) [] | l <- ls ]
   where
     st0 = LemmaState ls mempty mempty mempty mempty mempty 0
     add st pl = indexPending (normalizePending pl) st
+
+-- | Adds lemmas to a state that was built for fewer lemmas, giving each new
+-- one a root pending lemma. The lemmas that the state already has are kept
+-- with everything matched so far.
+--
+-- The candidates seen before are not matched against the new lemmas; the
+-- caller must add them again.
+addLemmas :: [Lemma] -> LemmaState oc -> LemmaState oc
+addLemmas ls st =
+  foldl (\s l -> indexPending (normalizePending (PendingLemma l (Su mempty) [])) s)
+        st { lsLemmas = lsLemmas st ++ new }
+        new
+  where new = L.nub [ l | l <- ls, l `notElem` lsLemmas st ]
 
 indexPending :: PendingLemma oc -> LemmaState oc -> LemmaState oc
 indexPending pl st = st
@@ -468,39 +489,100 @@ registerInstantiated ops key il st = case M.lookup key (lsInstantiated st) of
 -- | A newly instantiated lemma, to be sent to the SMT solver.
 data Emission oc = Emission InstKey (InstLemma oc)
 
+-- | The result of adding candidates: the new state, the lemmas to send to the
+-- SMT solver and the candidates that the instantiated lemmas offered.
+type Added oc = (LemmaState oc, [Emission oc], [Candidate oc])
+
 -- | Matches a candidate against the pending lemmas that have a component
 -- it can match, registers the resulting pending lemmas (keeping the
 -- originals) and retries the candidate against each new one, since a
 -- candidate may match several components of a lemma. Lemmas that bind all
 -- their variables are instantiated; the fresh ones are returned.
 --
+-- When an instantiated lemma has satisfiable ordering constraints (see
+-- 'offerFromLemma'), its unmatched components are offered as new candidates,
+-- which are fed back into the state (with their subexpressions) and also
+-- returned, so that the caller can add them to its own set of candidates.
+-- Lemmas already instantiated are never emitted again, but a collision with
+-- weaker ordering constraints can make new candidates admissible.
+--
 -- Adding the same candidate again produces nothing new.
 addCandidate
-  :: Monad m => OCOps m oc -> Candidate oc -> LemmaState oc
-  -> m (LemmaState oc, [Emission oc])
-addCandidate ops cand st0 = case headKey [] (cdExpr cand) of
-  Nothing -> return (st0, [])
+  :: Monad m => OCOps m oc -> Candidate oc -> LemmaState oc -> m (Added oc)
+addCandidate ops cand st = addOne ops cand (st, [], [])
+
+addOne :: Monad m => OCOps m oc -> Candidate oc -> Added oc -> m (Added oc)
+addOne ops cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
+  Nothing -> return acc0
   Just hk -> do
-    let st1 = st0 { lsCandInfo = M.insert (cdExpr cand, cdPol cand) (cdOC cand) (lsCandInfo st0) }
-        starts = [ (pl, c) | (pl, c) <- pendingFor hk (cdPol cand) st1 ]
-    foldM (\(st, es) (pl, c) -> extend pl c st es) (st1, []) starts
+    (_, st1) <- recordInfo ops (cdExpr cand, cdPol cand) (cdOC cand) st0
+    foldM (\acc (pl, c) -> extend pl c acc) (st1, es0, cs0) (pendingFor hk (cdPol cand) st1)
   where
-    extend pl comp st es =
+    extend pl comp acc@(st, es, cs) =
       case matchPartial (map fst (lemVars (plLemma pl))) (plSubst pl) (cmpExpr comp) (cdExpr cand) of
-        Nothing -> return (st, es)
+        Nothing -> return acc
         Just su -> do
           let pl' = normalizePending pl { plSubst = su, plMatched = (comp, cand) : plMatched pl }
           case mkInstLemma pl' of
             Just (k, il) -> do
               (r, st') <- registerInstantiated ops k il st
-              return (st', if r == Fresh then es ++ [Emission k il] else es)
+              if r == Unchanged then return (st', es, cs) else do
+                let cur = M.lookupDefault il k (lsInstantiated st')
+                offered <- offerFromLemma ops cur
+                foldM (offer ops) (st', if r == Fresh then es ++ [Emission k il] else es, cs) offered
             Nothing -> do
               (r, st') <- registerPending ops pl' st
-              if r == Unchanged then return (st', es) else do
+              if r == Unchanged then return (st', es, cs) else do
                 let cur = M.lookupDefault pl' (pendingKey pl') (lsPendingSeen st')
-                foldM (\(s, e) (c, req) ->
-                         if admits req (cdPol cand) then extend cur c s e else return (s, e))
-                      (st', es) (unmatchedComponents cur)
+                foldM (\a (c, req) ->
+                         if admits req (cdPol cand) then extend cur c a else return a)
+                      (st', es, cs) (unmatchedComponents cur)
+
+-- | Merges the ordering constraints of a candidate into @lsCandInfo@. The flag
+-- tells whether the stored constraints changed (or were absent).
+recordInfo
+  :: Monad m => OCOps m oc -> (Expr, Polarity) -> oc -> LemmaState oc
+  -> m ((oc, Bool), LemmaState oc)
+recordInfo ops key oc st = do
+  r@(merged, _) <- case M.lookup key (lsCandInfo st) of
+    Nothing  -> return (oc, True)
+    Just old -> mergeOC ops old oc
+  return (r, st { lsCandInfo = M.insert key merged (lsCandInfo st) })
+
+-- | Adds a candidate offered by an instantiated lemma. It is always reported;
+-- its subexpressions are fed back into the engine only when its constraints
+-- are new or got weaker.
+offer :: Monad m => OCOps m oc -> Added oc -> Candidate oc -> m (Added oc)
+offer ops (st, es, cs) cand = do
+  ((oc, changed), st') <- recordInfo ops (cdExpr cand, cdPol cand) (cdOC cand) st
+  let cand' = cand { cdOC = oc }
+      acc   = (st', es, cs ++ [cand'])
+  if changed then foldM (flip (addOne ops)) acc (subCandidates cand') else return acc
+
+-- | A candidate together with its subexpressions at the polarities they
+-- occur in, all with the constraints of the candidate.
+subCandidates :: Candidate oc -> [Candidate oc]
+subCandidates (Candidate e pol oc) =
+  [ Candidate s p oc | q <- pols, (s, p, _) <- subExprsPol q e ]
+  where pols = case pol of { Both -> [Pos, Neg]; _ -> [pol] }
+
+-- | The unmatched components of an instantiated lemma that can be offered as
+-- candidates, with their ordering constraints.
+--
+-- The constraints of a new candidate @u@ are the union of the refinements of
+-- the matched candidates: @union_i (refine c_i E_i u)@, where @E_i@ is the
+-- candidate matched with a component and @c_i@ its constraints. The context
+-- of a matched subexpression is ignored. The candidate is offered only if
+-- the constraints are satisfiable.
+offerFromLemma :: Monad m => OCOps m oc -> InstLemma oc -> m [Candidate oc]
+offerFromLemma ops il = fmap concat $ forM (ilNewCands il) $ \(e, pol) -> do
+  ocs <- forM (ilMatched il) $ \(_, cd) -> ocRefine ops (cdOC cd) (cdExpr cd) e
+  case ocs of
+    []       -> return []
+    (o : os) -> do
+      u <- foldM (ocUnion ops) o os
+      sat <- ocIsSat ops u
+      return [ Candidate e pol u | sat ]
 
 -- | The components of a lemma that were not matched, as new candidates.
 --

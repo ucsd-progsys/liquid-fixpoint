@@ -265,6 +265,8 @@ pleTrie t env = loopT env ctx0 diff0 Nothing res0 t
       , icInitialLHSs  = mempty
       , icEmitted      = mempty
       , icInstEqs      = mempty
+      , icLemmaSts     = mempty
+      , icRwCids       = []
       }
 
 loopT
@@ -391,14 +393,16 @@ evalToSMT msg cfg ctx bs (e1,e2) = toSMT ("evalToSMT:" ++ msg) cfg ctx bs (EEq e
 -- >       or the environment becomes inconsistent
 --
 evalCandsLoop :: Config -> ICtx -> Knowledge -> EvalST ICtx
-evalCandsLoop cfg ictx0 γ = go ictx0 mempty 0
+evalCandsLoop cfg ictx0 γ = go ictx0 0
   where
-    lemmas = autoRewriteLemmas (getAutoRws γ (icSubcId ictx0))
+    -- Only lemmas allowed in all the constraints below the node are used, as
+    -- a lemma emitted here is visible to all of them.
+    lemmas = commonLemmas [ autoRewriteLemmas (getAutoRws γ (Just cid)) | cid <- icRwCids ictx0 ]
 
-    go :: ICtx -> M.HashMap ExScope (Lemmas.LemmaState ()) -> Int -> EvalST ICtx
-    go ictx _ _ | all null (icCands ictx) = return ictx
-    go ictx0' lsts0 i = do
-      (lsts, ictx) <- feedLemmas lsts0 ictx0'
+    go :: ICtx -> Int -> EvalST ICtx
+    go ictx _ | all null (icCands ictx) = return ictx
+    go ictx0' i = do
+      ictx <- feedLemmas ictx0'
       inconsistentEnv <- testForInconsistentEnvironment
       if inconsistentEnv
         then return ictx
@@ -423,38 +427,65 @@ evalCandsLoop cfg ictx0 γ = go ictx0 mempty 0
                         { icEquals = M.unionWith S.union (icEquals ictx) unknownEqs
                         , icAssms  = S.filter (not . isTautoPred) eqsSMT
                         }
-                  go (ictx'' { icCands = M.fromList $ zip scopes (zipWith rebuildCands candList candss) }) lsts (i + 1)
+                  go (ictx'' { icCands = M.fromList $ zip scopes (zipWith rebuildCands candList candss) }) (i + 1)
 
 
     -- Matches the candidates against the lemmas with hypotheses or
     -- non-equational conclusions and asserts the new instantiations.
-    feedLemmas lsts ictx
-      | null lemmas = return (lsts, ictx)
+    feedLemmas ictx
+      | null lemmas = return ictx
       | otherwise = do
           ctx' <- gets evKCtx
+          ocA <- gets evOCAlgebra
+          let ops = lemmaOCOps ocA
+              top0 = OC.top ocA
           results <- forM (M.toList (icCands ictx)) $ \(scope, scopeCands) -> do
-            let st0 = M.lookupDefault (Lemmas.newLemmaState lemmas) scope lsts
-                cands = [ Lemmas.Candidate e p () | (e, p, _) <- getCandidates scopeCands ]
-            (st, es) <- foldM (\(s, acc) c -> do (s', e) <- Lemmas.addCandidate trivialOCOps c s
-                                                 return (s', acc ++ e))
-                              (st0, []) cands
+            let stOld = M.lookupDefault (Lemmas.newLemmaState lemmas) scope (icLemmaSts ictx)
+                st0 = Lemmas.addLemmas lemmas stOld
+                -- Candidates already fed with the same or weaker constraints
+                -- have been matched against all the lemmas in the state. They
+                -- only need to be fed again if there are new lemmas.
+                lemmasAdded = length (Lemmas.lsLemmas st0) /= length (Lemmas.lsLemmas stOld)
+                -- candidates derived from lemmas keep the constraints
+                -- recorded in the state; the others have none
+                feedTop (s, es, cs) (top, pol) = do
+                  let oc = M.lookupDefault top0 (top, pol) (Lemmas.lsCandInfo s)
+                  alreadyFed <- case M.lookup (top, pol) (Lemmas.lsCandInfo stOld) of
+                    Just old | not lemmasAdded -> Lemmas.ocNotStronger ops old oc
+                    _ -> return False
+                  if alreadyFed then return (s, es, cs) else
+                    foldM (\acc (e, p, _) -> Lemmas.addOne ops (Lemmas.Candidate e p oc) acc)
+                          (s, es, cs) (getCandidates (M.singleton top pol))
+            (st, es, cs) <- foldM feedTop (st0, [], []) (M.toList scopeCands)
             let fs = [ emittedFormula il | Lemmas.Emission _ il <- es ]
-            let new = M.fromListWith (<>) [ c | Lemmas.Emission _ il <- es, c <- Lemmas.ilNewCands il ]
-            let eqs = S.fromList [ InstEq l r (Lemmas.ilHyps il) | Lemmas.Emission _ il <- es, Just (l, r) <- [Lemmas.ilEq il] ]
+                new = M.fromListWith (<>) [ (Lemmas.cdExpr c, Lemmas.cdPol c) | c <- cs ]
+                eqs = S.fromList [ InstEq l r (Lemmas.ilHyps il) | Lemmas.Emission _ il <- es, Just (l, r) <- [Lemmas.ilEq il] ]
             return (scope, st, S.fromList fs, new, eqs)
-          let lsts' = M.fromList [ (s, st) | (s, st, _, _, _) <- results ]
+          let lsts' = M.union (M.fromList [ (s, st) | (s, st, _, _, _) <- results ]) (icLemmaSts ictx)
               newFs = M.fromList [ (s, fs) | (s, _, fs, _, _) <- results, not (S.null fs) ]
               newCands = M.fromList [ (s, c) | (s, _, _, c, _) <- results, not (M.null c) ]
               newInstEqs = M.fromList [ (s, eqs) | (s, _, _, _, eqs) <- results, not (S.null eqs) ]
-              smtFs = S.unions [ S.map (toSMT "lemma" cfg ctx' s) fs | (s, fs) <- M.toList newFs ]
-          return ( lsts'
-                 , ictx { icAssms   = S.union (icAssms ictx) (S.filter (not . isTautoPred) smtFs)
-                        , icEmitted = M.unionWith S.union (icEmitted ictx) newFs
-                        , icInstEqs = M.unionWith S.union (icInstEqs ictx) newInstEqs
-                        , icCands   = M.unionWith (M.unionWith (<>)) (icCands ictx) newCands } )
+          let smtFs = S.unions [ S.map (toSMT "lemma" cfg ctx' s) fs | (s, fs) <- M.toList newFs ]
+          return ictx
+            { icLemmaSts = lsts'
+            , icAssms    = S.union (icAssms ictx) (S.filter (not . isTautoPred) smtFs)
+            , icEmitted  = M.unionWith S.union (icEmitted ictx) newFs
+            , icInstEqs  = M.unionWith S.union (icInstEqs ictx) newInstEqs
+            , icCands    = M.unionWith (M.unionWith (<>)) (icCands ictx) newCands
+            }
 
-    trivialOCOps :: Lemmas.OCOps (StateT EvalEnv IO) ()
-    trivialOCOps = Lemmas.OCOps (\_ _ -> return True) (\_ _ -> return ())
+    -- The ordering constraints operations over the REST algebra. Terms that
+    -- REST cannot represent are not refined.
+    lemmaOCOps :: OCAlgebra OCType RuntimeTerm IO -> Lemmas.OCOps (StateT EvalEnv IO) OCType
+    lemmaOCOps ocA = Lemmas.OCOps
+      { Lemmas.ocNotStronger = \a b -> liftIO (OC.notStrongerThan ocA a b)
+      , Lemmas.ocUnion       = \a b -> return (OC.union ocA a b)
+      , Lemmas.ocRefine      = \c a b ->
+          if isExprRewritable a && isExprRewritable b
+            then liftIO (OC.refine ocA c (Rewrite.convert a) (Rewrite.convert b))
+            else return c
+      , Lemmas.ocIsSat       = liftIO . OC.isSat ocA
+      }
     testForInconsistentEnvironment :: EvalST Bool
     testForInconsistentEnvironment =
       knPredsEvalST γ PFalse
@@ -545,6 +576,9 @@ data ICtx    = ICtx
   , icInitialLHSs :: M.HashMap ExScope (S.HashSet Expr)  -- ^ LHS candidates before any unfoldings
   , icEmitted :: M.HashMap ExScope (S.HashSet Expr)
                                                      -- ^ Instantiated lemmas with hypotheses or non-equational conclusions
+  , icLemmaSts :: M.HashMap ExScope (Lemmas.LemmaState OCType)
+                                                     -- ^ State of the lemma engine, shared by the nodes of a path of the trie
+  , icRwCids :: [SubcId]                             -- ^ The constraints below the current node (just the current one at a leaf)
   , icInstEqs :: M.HashMap ExScope (S.HashSet InstEq)
                                                      -- ^ Instantiated equality lemmas, used as conditional rewrites by REST
   }
@@ -606,6 +640,7 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
            , icCands  = M.unionWith (M.unionWith (<>)) candsPolarity (icCands ictx)
            , icSimpl  = icSimpl ictx <> econsts
            , icSubcId = cidMb
+           , icRwCids = maybe (maybe [] collectConstraints mCTrie) pure cidMb
            , icANFs   = anfBinds
            , icLRWs   = mconcat $ icLRWs ictx : newLRWs
            , icBindIds = ibinds
@@ -1912,3 +1947,8 @@ autoRewriteLemmas ars =
 -- | The implication @(H0 => ... => C)[s]@ of an instantiated lemma.
 emittedFormula :: Lemmas.InstLemma oc -> Expr
 emittedFormula il = foldr PImp (Lemmas.ilConcl il) (Lemmas.ilHyps il)
+
+-- | The lemmas that appear in all the lists.
+commonLemmas :: [[Lemmas.Lemma]] -> [Lemmas.Lemma]
+commonLemmas []       = []
+commonLemmas (l : ls) = [ x | x <- l, all (x `elem`) ls ]

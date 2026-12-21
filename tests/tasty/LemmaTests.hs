@@ -50,6 +50,8 @@ tests =
       , lemmaStateTests
       , addCandidateTests
       , newCandidatesTests
+      , orderingTests
+      , addLemmasTests
       ]
 
 lemmaParsingTests :: TestTree
@@ -171,7 +173,7 @@ candidateTests = testGroup "getCandidates"
       , icSubcId = Nothing, icANFs = [], icLRWs = mempty
       , icEtaBetaFlag = False, icExtensionalityFlag = False
       , icLocalRewritesFlag = False, icBindIds = mempty
-      , icFreshExistentialCounter = 0, icInitialLHSs = mempty, icEmitted = mempty, icInstEqs = mempty
+      , icFreshExistentialCounter = 0, icInitialLHSs = mempty, icEmitted = mempty, icInstEqs = mempty, icLemmaSts = mempty, icRwCids = []
       }
 
 matchPartialTests :: TestTree
@@ -281,9 +283,9 @@ lemmaStateTests = testGroup "LemmaState"
       Right [l] -> l
       _         -> error "lemma"
     ops :: OCOps IO Int
-    ops = OCOps (\a b -> return (a <= b)) (\a b -> return (max a b))
+    ops = OCOps (\a b -> return (a <= b)) (\a b -> return (max a b)) (\c _ _ -> return c) (const (return True))
     setOps :: OCOps IO [Int]
-    setOps = OCOps (\a b -> return (all (`elem` b) a && a == b)) (\a b -> return (a ++ b))
+    setOps = OCOps (\a b -> return (all (`elem` b) a && a == b)) (\a b -> return (a ++ b)) (\c _ _ -> return c) (const (return True))
     firstLemma ls = case ls of { (l:_) -> l; [] -> error "no lemma" }
 
 firstPending :: Lemma -> Candidate oc -> PendingLemma oc
@@ -297,7 +299,7 @@ addCandidateTests = testGroup "addCandidate"
       let l = mkL [p x, EApp (EVar "q") y] (PAtom Lt x y)
           cs = [Candidate (p z) Neg (0 :: Int), Candidate (EApp (EVar "q") x) Neg 0]
           run order = do
-            (_, es) <- foldM (\(st, acc) c -> do (st', e) <- addCandidate ops c st
+            (_, es) <- foldM (\(st, acc) c -> do (st', e, _) <- addCandidate ops c st
                                                  return (st', acc ++ e))
                              (newLemmaState [l], []) order
             return [ (ilHyps il, ilConcl il) | Emission _ il <- es ]
@@ -307,17 +309,17 @@ addCandidateTests = testGroup "addCandidate"
       a @?= b
   , testCase "one candidate matching both sides of an equality" $ do
       let l = mkL [] (PAtom Eq (f x) (f y))
-      (_, es) <- addCandidate ops (Candidate (f z) Pos (0 :: Int)) (newLemmaState [l])
+      (_, es, _) <- addCandidate ops (Candidate (f z) Pos (0 :: Int)) (newLemmaState [l])
       [ ilConcl il | Emission _ il <- es ] @?= [PAtom Eq (f z) (f z)]
   , testCase "adding a candidate twice changes nothing" $ do
       let l = mkL [p x] (PAtom Lt x y)
           c = Candidate (p z) Neg (0 :: Int)
-      (st1, _) <- addCandidate ops c (newLemmaState [l])
-      (st2, es) <- addCandidate ops c st1
+      (st1, _, _) <- addCandidate ops c (newLemmaState [l])
+      (st2, es, _) <- addCandidate ops c st1
       length es @?= 0
       M.size (lsPendingSeen st2) @?= M.size (lsPendingSeen st1)
   , testCase "pending count is reported" $ do
-      (st, _) <- addCandidate ops (Candidate (p z) Neg (0 :: Int)) (newLemmaState [mkL [p x] (PAtom Lt x y)])
+      (st, _, _) <- addCandidate ops (Candidate (p z) Neg (0 :: Int)) (newLemmaState [mkL [p x] (PAtom Lt x y)])
       lsMaxPending st @?= 2
   ]
   where
@@ -325,7 +327,7 @@ addCandidateTests = testGroup "addCandidate"
       Right [l] -> l
       _         -> error "lemma"
     ops :: OCOps IO Int
-    ops = OCOps (\a b -> return (a <= b)) (\a b -> return (max a b))
+    ops = OCOps (\a b -> return (a <= b)) (\a b -> return (max a b)) (\c _ _ -> return c) (const (return True))
 
 newCandidatesTests :: TestTree
 newCandidatesTests = testGroup "newCandidates"
@@ -363,3 +365,72 @@ newCandidatesTests = testGroup "newCandidates"
                  (pl':_) -> pl'
                  []      -> error "no match"
       in  newCandidates pl (subst (plSubst pl))
+
+orderingTests :: TestTree
+orderingTests = testGroup "ordering constraints"
+  [ testCase "mergeOC: keeps the weaker, or the union" $ do
+      mergeOC fuel 5 (3 :: Int) >>= (@?= (5, False))
+      mergeOC fuel 3 5 >>= (@?= (5, True))
+      mergeOC sets [1] [2 :: Int] >>= (@?= ([1, 2], True))
+  , testCase "a new candidate is accepted when the refined constraints are satisfiable" $ do
+      (_, es, cs) <- addCandidate fuel (Candidate (p z) Neg 1) (newLemmaState [lemma1])
+      length es @?= 1
+      [ (cdExpr c, cdPol c, cdOC c) | c <- cs ] @?= [(q z, Neg, 0)]
+  , testCase "a new candidate is rejected when they are not, but the lemma is still emitted" $ do
+      (_, es, cs) <- addCandidate fuel (Candidate (p z) Neg 0) (newLemmaState [lemma1])
+      length es @?= 1
+      length cs @?= 0
+  , testCase "the constraints of a candidate are the union over the matched ones" $ do
+      let l = lemma [p x, q y] (PAtom Lt x y)
+      (_, _, cs) <- foldM (\(st, _, acc) c -> do (st', e, c') <- addCandidate fuel c st
+                                                 return (st', e, acc ++ c'))
+                          (newLemmaState [l], [], [])
+                          [Candidate (p z) Neg 3, Candidate (q z) Neg 1]
+      [ cdOC c | c <- cs, cdExpr c == PAtom Lt z z ] @?= [2]
+  , testCase "a weaker duplicate admits candidates the first one rejected" $ do
+      let c n = Candidate (p z) Neg n
+      (st1, es1, cs1) <- addCandidate fuel (c 0) (newLemmaState [lemma1])
+      (_, es2, cs2) <- addCandidate fuel (c 3) st1
+      (length es1, length cs1) @?= (1, 0)
+      (length es2, [ (cdExpr d, cdOC d) | d <- cs2 ]) @?= (0, [(q z, 2)])
+  , testCase "an equal duplicate offers nothing new" $ do
+      let c = Candidate (p z) Neg (3 :: Int)
+      (st1, _, _) <- addCandidate fuel c (newLemmaState [lemma1])
+      (_, es, cs) <- addCandidate fuel c st1
+      (length es, length cs) @?= (0, 0)
+  ]
+  where
+    q e = EApp (EVar "q") e
+    lemma hs c = case lemmaFromExpr vs (foldr PImp c hs) of
+      Right [l] -> l
+      _         -> error "lemma"
+    lemma1 = case lemmaFromExpr [("x", intSort)] (PImp (p x) (q x)) of
+      Right [l] -> l
+      _         -> error "lemma"
+    -- the constraints are the remaining rewrite steps
+    fuel :: OCOps IO Int
+    fuel = OCOps (\a b -> return (a >= b)) (\a b -> return (max a b)) (\c _ _ -> return (c - 1)) (\c -> return (c >= 0))
+    sets :: OCOps IO [Int]
+    sets = OCOps (\a b -> return (all (`elem` b) a && a == b)) (\a b -> return (a ++ b)) (\c _ _ -> return c) (const (return True))
+
+addLemmasTests :: TestTree
+addLemmasTests = testGroup "addLemmas"
+  [ testCase "keeps what was matched and adds roots for new lemmas only" $ do
+      (st1, es1, _) <- addCandidate ops (Candidate (p z) Neg 0) (newLemmaState [l1])
+      let st2 = addLemmas [l1, l2] st1
+      length (lsLemmas st2) @?= 2
+      M.size (lsInstantiated st2) @?= M.size (lsInstantiated st1)
+      length es1 @?= 1
+      (_, es2, _) <- addCandidate ops (Candidate (EApp (EVar "r") z) Neg 0) st2
+      length es2 @?= 1
+      (_, es3, _) <- addCandidate ops (Candidate (p z) Neg 0) st2
+      length es3 @?= 0
+  ]
+  where
+    mk hs c = case lemmaFromExpr [("x", intSort)] (foldr PImp c hs) of
+      Right [l] -> l
+      _         -> error "lemma"
+    l1 = mk [p x] (EApp (EVar "q") x)
+    l2 = mk [EApp (EVar "r") x] (EApp (EVar "q") x)
+    ops :: OCOps IO Int
+    ops = OCOps (\a b -> return (a >= b)) (\a b -> return (max a b)) (\c _ _ -> return c) (const (return True))
