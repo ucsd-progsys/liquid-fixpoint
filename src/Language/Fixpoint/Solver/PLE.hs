@@ -59,7 +59,6 @@ import Language.REST.SMT (withZ3, SolverHandle)
 
 import           Control.Monad (filterM, foldM, forM, forM_, when, replicateM, zipWithM)
 import           Control.Monad.State
-import           Control.Monad.Trans.Maybe
 import           Data.Bifunctor (second)
 import qualified Data.HashMap.Strict  as M
 import qualified Data.HashMap.Lazy  as HashMap.Lazy
@@ -428,7 +427,44 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
                         { icEquals = M.unionWith S.union (icEquals ictx) unknownEqs
                         , icAssms  = S.filter (not . isTautoPred) eqsSMT
                         }
-                  go (ictx'' { icCands = M.fromList $ zip scopes (zipWith rebuildCands candList candss) }) (i + 1)
+                  ocA <- gets evOCAlgebra
+                  let ops = lemmaOCOps ocA
+                  lsts <- forM (zip3 scopes candList candss) $ \(scope, cl, css) ->
+                    case M.lookup scope (icLemmaSts ictx'') of
+                      Nothing -> return Nothing
+                      Just st -> Just . (,) scope <$> inheritInfo ops cl css st
+                  go (ictx'' { icCands = M.fromList $ zip scopes (zipWith rebuildCands candList candss)
+                             , icLemmaSts = M.union (M.fromList (Mb.catMaybes lsts)) (icLemmaSts ictx'')
+                             }) (i + 1)
+
+    -- A candidate that evaluates to other expressions (unfolding) passes its
+    -- ordering constraints on to them, refined with the unfolding step as
+    -- REST does along a path. Without this, constraints would be lost on each
+    -- iteration and a diverging lemma would produce candidates forever.
+    -- Only candidates derived from lemmas have constraints to pass, as REST
+    -- only refines after a rewrite.
+    inheritInfo ops cl css st0 =
+      foldM
+        (\st ((old, p), news) -> do
+           minfo <- infoFor ops st old p
+           case minfo of
+             Nothing -> return st
+             Just oc ->
+               if not (S.member old (Lemmas.lsDerived st)) then return st else
+                 foldM (\s n ->
+                          if n == old then return s else do
+                            oc' <- Lemmas.ocRefine ops oc old n
+                            (\s' -> s' { Lemmas.lsDerived = S.insert n (Lemmas.lsDerived s') }) . snd <$> Lemmas.recordInfo ops (n, p) oc' s)
+                       st news)
+        st0 (zip cl css)
+
+
+    -- The candidates of a scope keep one merged polarity, so the constraints
+    -- recorded under any polarity apply to them.
+    infoFor ops st e p =
+      case [ oc | q <- [p, Pos, Neg, Lemmas.Both], Just oc <- [M.lookup (e, q) (Lemmas.lsCandInfo st)] ] of
+        []       -> return Nothing
+        (o : os) -> Just <$> foldM (Lemmas.ocUnion ops) o os
 
 
     -- Matches the candidates against the lemmas with hypotheses or
@@ -450,13 +486,14 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
                 -- candidates derived from lemmas keep the constraints
                 -- recorded in the state; the others have none
                 feedTop (s, es, cs) (top, pol) = do
-                  let oc = M.lookupDefault top0 (top, pol) (Lemmas.lsCandInfo s)
+                  oc <- Mb.fromMaybe top0 <$> infoFor ops s top pol
                   alreadyFed <- case M.lookup (top, pol) (Lemmas.lsCandInfo stOld) of
-                    Just old | not lemmasAdded -> Lemmas.ocNotStronger ops old oc
+                    Just old | not lemmasAdded, S.member (top, pol) (Lemmas.lsFed stOld) -> Lemmas.ocNotStronger ops old oc
                     _ -> return False
                   if alreadyFed then return (s, es, cs) else
                     foldM (\acc (e, p, _) -> Lemmas.addOne ops (Lemmas.Candidate e p oc) acc)
-                          (s, es, cs) (getCandidates (M.singleton top pol))
+                          (s { Lemmas.lsFed = S.insert (top, pol) (Lemmas.lsFed s) }, es, cs)
+                          (getCandidates (M.singleton top pol))
             (st, es, cs) <- foldM feedTop (st0, [], []) (M.toList scopeCands)
             let fs = [ emittedFormula il | Lemmas.Emission _ il <- es ]
                 new = M.fromListWith (<>) [ (Lemmas.cdExpr c, Lemmas.cdPol c) | c <- cs ]
@@ -1181,17 +1218,7 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
                 (rwArgs ebs)
                 (c rparams)
         if ok then do
-          let autorws = getAutoRws γ (icSubcId ctx)
-              instEqs = S.toList $ M.lookupDefault mempty ebs (icInstEqs ctx)
-              getRW (subE, toE) autorw = do
-                (subE', c') <-
-                  Rewrite.getRewrite
-                    (oc rparams)
-                    (rwArgs ebs)
-                    (c rparams)
-                    subE
-                    autorw
-                pure  ((subE, subE'), toE subE', c')
+          let instEqs = S.toList $ M.lookupDefault mempty ebs (icInstEqs ctx)
               getInstRW (subE, toE) ieq = do
                 r <- Rewrite.getInstRewrite
                        (oc rparams)
@@ -1203,11 +1230,9 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
                   Rewrite.InstRewritten subE' c' -> (Just ((subE, subE'), toE subE', c'), False)
                   Rewrite.BlockedByHyps          -> (Nothing, True)
                   Rewrite.NoInstRewrite          -> (Nothing, False)
-          let getRWs' s  = Mb.catMaybes <$> mapM (runMaybeT . getRW s) autorws
-              getInstRWs' s = unzip <$> mapM (getInstRW s) instEqs
-          rws <- concat <$> mapM getRWs' (subExprs lastExpr)
+          let getInstRWs' s = unzip <$> mapM (getInstRW s) instEqs
           (instRws, blocked) <- unzip <$> mapM getInstRWs' (subExprs lastExpr)
-          return (rws ++ Mb.catMaybes (concat instRws), or (concat blocked))
+          return (Mb.catMaybes (concat instRws), or (concat blocked))
         else
           return ([], False)
 
@@ -1953,16 +1978,15 @@ getCandidates cands =
   , sub <- subExprsPol p top
   ]
 
--- | The lemmas of the rewrites that the lemma engine handles: those with
--- hypotheses or a conclusion that is not an equality. Plain equalities are
--- handled by 'evalREST' directly.
+-- | The lemmas of the rewrites, as handled by the lemma engine. The
+-- refinements of the arguments are hypotheses too.
 autoRewriteLemmas :: [AutoRewrite] -> [Lemmas.Lemma]
 autoRewriteLemmas ars =
   [ l
   | ar <- ars
-  , not (null (arHyps ar)) || Mb.isNothing (Lemmas.isEquality (arConcl ar))
   , let vs = [ (s, sort) | RR sort (Reft (s, _)) <- arArgs ar ]
-  , Right ls <- [Lemmas.lemmaFromExpr vs (foldr PImp (arConcl ar) (arHyps ar))]
+        argHyps = [ p | RR _ (Reft (_, p)) <- arArgs ar, not (isTautoPred p) ]
+  , Right ls <- [Lemmas.lemmaFromExpr vs (foldr PImp (arConcl ar) (argHyps ++ arHyps ar))]
   , l <- ls
   ]
 

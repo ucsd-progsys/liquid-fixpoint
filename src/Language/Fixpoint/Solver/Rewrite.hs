@@ -5,8 +5,7 @@
 {-# LANGUAGE ScopedTypeVariables       #-}
 
 module Language.Fixpoint.Solver.Rewrite
-  ( getRewrite
-  , getInstRewrite
+  ( getInstRewrite
   , InstEq(..)
   , InstRewrite(..)
   , subExprs
@@ -27,10 +26,8 @@ module Language.Fixpoint.Solver.Rewrite
 
 import           Control.Monad (guard)
 import           Control.Monad.IO.Class
-import           Control.Monad.Trans.Maybe
 import           Data.Hashable
 import qualified Data.HashMap.Strict  as M
-import qualified Data.HashSet         as S
 import qualified Data.List            as L
 import qualified Data.Text as TX
 import           GHC.IO.Handle.Types (Handle)
@@ -124,44 +121,6 @@ passesTerminationCheck aoc rwArgs c =
   case rwTerminationOpts rwArgs of
     RWTerminationCheckEnabled  -> isSat aoc c
     RWTerminationCheckDisabled -> return True
-
--- | Yields the result of rewriting an expression with an autorewrite equation.
---
--- The result contains the rewritten expression and the ordering constraints.
---
--- Yields nothing if:
---
---  * The expression does not match the left-hand side of the autorewrite
---  * The result of the rewrite is identical to the original expression
---  * Any of the arguments of the autorewrite has a refinement type which is
---    not satisfied in the current context.
---
-getRewrite ::
-     OCAlgebra oc Expr IO
-  -> RewriteArgs
-  -> oc
-  -> Expr
-  -> AutoRewrite
-  -> MaybeT SmtM (Expr, oc)
-getRewrite aoc rwArgs c subE rw@(AutoRewrite args hyps _) =
-  do
-    guard (null hyps)
-    (lhs, rhs) <- MaybeT $ return $ arEquality rw
-    guard $ all (`S.member` syms lhs) [v | v <- freeVars, S.member v (syms rhs)]
-    su <- MaybeT $ return $ matchExpr freeVars lhs subE
-    let subE' = subst su rhs
-    guard $ subE /= subE'
-    mapM_ (checkArgValidity su) args
-    c' <- case rwTerminationOpts rwArgs of
-      RWTerminationCheckEnabled  -> liftIO $ refine aoc c subE subE'
-      RWTerminationCheckDisabled -> return c
-    return (subE', c')
-  where
-    freeVars = [s | RR _ (Reft (s, _)) <- args ]
-
-    checkArgValidity su (RR _ (Reft (_s, e))) = do
-      valid <- MaybeT $ Just <$> isRWValid rwArgs (subst su e)
-      guard valid
 
 -- | An instantiated equality lemma: @lhs == rhs@ provided the hypotheses
 -- hold. Both directions are rewrites.

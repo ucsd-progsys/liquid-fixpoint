@@ -55,6 +55,7 @@ module Language.Fixpoint.Solver.Lemmas
   , addOne
   , offerFromLemma
   , subCandidates
+  , recordInfo
   , newCandidates
   ) where
 
@@ -373,6 +374,12 @@ data LemmaState oc = LemmaState
   , lsInstEqs      :: M.HashMap Expr [InstKey]
   , lsCandInfo     :: M.HashMap (Expr, Polarity) oc
   , lsMaxPending   :: Int
+  , lsFed          :: S.HashSet (Expr, Polarity)
+      -- ^ the candidates fed to the state by the caller, as opposed to those
+      -- only recorded in 'lsCandInfo'
+  , lsDerived      :: S.HashSet Expr
+      -- ^ the candidates offered by instantiated lemmas, or unfoldings of
+      -- them; only these carry meaningful ordering constraints
   }
 
 unmatchedComponents :: PendingLemma oc -> [(Component, Polarity)]
@@ -385,7 +392,7 @@ unmatchedComponents pl =
 newLemmaState :: [Lemma] -> LemmaState oc
 newLemmaState ls = foldl add st0 [ PendingLemma l (Su mempty) [] | l <- ls ]
   where
-    st0 = LemmaState ls mempty mempty mempty mempty mempty 0
+    st0 = LemmaState ls mempty mempty mempty mempty mempty 0 mempty mempty
     add st pl = indexPending (normalizePending pl) st
 
 -- | Adds lemmas to a state that was built for fewer lemmas, giving each new
@@ -554,7 +561,8 @@ recordInfo ops key oc st = do
 -- are new or got weaker.
 offer :: Monad m => OCOps m oc -> Added oc -> Candidate oc -> m (Added oc)
 offer ops (st, es, cs) cand = do
-  ((oc, changed), st') <- recordInfo ops (cdExpr cand, cdPol cand) (cdOC cand) st
+  ((oc, changed), st0) <- recordInfo ops (cdExpr cand, cdPol cand) (cdOC cand) st
+  let st' = st0 { lsDerived = S.insert (cdExpr cand) (lsDerived st0) }
   let cand' = cand { cdOC = oc }
       acc   = (st', es, cs ++ [cand'])
   if changed then foldM (flip (addOne ops)) acc (subCandidates cand') else return acc
