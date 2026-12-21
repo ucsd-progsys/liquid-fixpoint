@@ -178,6 +178,7 @@ instEnv cfg scope info s cs restSolver = do
               , evExScope = []
               , evPendingUnfoldings = mempty
               , evNewEqualities = mempty
+              , evRetry = mempty
               , evSMTCache = mempty
               , evFuel = defFuelCount cfg
               , freshEtaNames = 0
@@ -393,7 +394,7 @@ evalToSMT msg cfg ctx bs (e1,e2) = toSMT ("evalToSMT:" ++ msg) cfg ctx bs (EEq e
 -- >       or the environment becomes inconsistent
 --
 evalCandsLoop :: Config -> ICtx -> Knowledge -> EvalST ICtx
-evalCandsLoop cfg ictx0 γ = go ictx0 0
+evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0 0
   where
     -- Only lemmas allowed in all the constraints below the node are used, as
     -- a lemma emitted here is visible to all of them.
@@ -412,7 +413,7 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
                     candList = map M.toList candMaps
                     cands = map (map fst) candList
                 (candss, uss) <- unzip <$> zipWithM (evalCand ictx' i) scopes cands
-                let noCandidateChanged = all and $ zipWith (zipWith eqCand) candss cands
+                let noCandidateChanged = and $ zipWith (\rs old -> and (zipWith (eqCand old) rs old)) candss cands
                     unknownEqs = M.unionWith S.difference (M.fromList (zip scopes uss)) (icEquals ictx)
                 if all null unknownEqs && noCandidateChanged then
                   return ictx
@@ -492,8 +493,10 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
 
     rebuildCands cl css = M.fromListWith (<>) [ (e, p) | ((_, p), es) <- zip cl css, e <- es ]
 
-    eqCand [e0] e1 = e0 == e1
-    eqCand _ _ = False
+    -- A candidate that evaluates to other existing candidates has not changed
+    -- anything either, which matters for expressions kept by retries.
+    eqCand _ [e0] e1 = e0 == e1
+    eqCand old es _ = not (null es) && all (`elem` old) es
 
     evalCand :: ICtx -> Int -> ExScope -> [Expr] -> EvalST ([[Expr]], S.HashSet (Expr, Expr))
     evalCand ictx i scope es = withExScope scope $ mapM (evalOne γ ictx i) es >>= collectEqs
@@ -746,6 +749,10 @@ data EvalEnv = EvalEnv
   , evNewEqualities :: EvEqualities -- ^ Equalities discovered during a traversal of
                                     -- an expression
   , evSMTCache :: M.HashMap Expr Bool -- ^ Whether an expression is valid or its negation
+  , evRetry :: S.HashSet Expr
+      -- ^ Expressions on which REST must run again in later iterations of
+      -- 'evalCandsLoop', because a rewrite was blocked by a hypothesis.
+      -- Updated by 'evalOneREST' from the result of 'evalREST'.
   , evFuel     :: FuelCount
 
   -- Eta expansion feature
@@ -792,20 +799,34 @@ getAutoRws γ mSubcId =
 -- definitions. When REST is in effect, more than one expression might
 -- be returned because expressions can then be rewritten in more than one
 -- way.
+-- REST runs in the first iteration of 'evalCandsLoop'. Expressions where a
+-- rewrite was blocked by a hypothesis are kept in 'evRetry', and REST runs
+-- on them again in later iterations, since the hypothesis can become valid
+-- once new facts are asserted.
 evalOne :: Knowledge -> ICtx -> Int -> Expr -> EvalST [Expr]
-evalOne γ ctx i e
-  | i > 0 || null (getAutoRws γ (icSubcId ctx)) = (:[]) <$> eval γ ctx NoRW e
-evalOne γ ctx _ e | isExprRewritable e = do
+evalOne γ ctx i e = do
+  retry <- gets (S.member e . evRetry)
+  if (i > 0 && not retry) || null (getAutoRws γ (icSubcId ctx))
+    then (:[]) <$> eval γ ctx NoRW e
+    else evalOneREST γ ctx e
+
+evalOneREST :: Knowledge -> ICtx -> Expr -> EvalST [Expr]
+evalOneREST γ ctx e | isExprRewritable e = do
     env <- get
     let oc :: OCAlgebra OCType RuntimeTerm IO
         oc = evOCAlgebra env
         rp = RP (contramap Rewrite.convert oc) [(e, PLE)] constraints
         constraints = OC.top oc
         emptyET = ExploredTerms.empty (EF (OC.union oc) (OC.notStrongerThan oc) (OC.refine oc)) ExploreWhenNeeded
-    es <- evalREST γ ctx rp
-    modify $ \st -> st { explored = Just emptyET }
+    (es0, blocked) <- evalREST γ ctx rp
+    -- the expression is kept so that the blocked rewrite can be retried
+    let es = if blocked && e `notElem` es0 then e : es0 else es0
+    modify $ \st -> st
+      { explored = Just emptyET
+      , evRetry = (if blocked then S.insert else S.delete) e (evRetry st)
+      }
     return es
-evalOne _ _ _ _ = return []
+evalOneREST _ _ _ = return []
 
 -- The FuncNormal and RWNormal evaluation strategies are used for REST
 -- For example, consider the following function:
@@ -1004,7 +1025,7 @@ deANF binds = map $ inlineInExpr (`HashMap.Lazy.lookup` bindEnv)
 -- The main difference with 'eval' is that 'evalREST' takes into account
 -- autorewrites.
 --
-evalREST :: Knowledge -> ICtx -> RESTParams OCType -> EvalST [Expr]
+evalREST :: Knowledge -> ICtx -> RESTParams OCType -> EvalST ([Expr], Bool)
 evalREST γ ctx rp = do
   env <- get
   cacheRef <- liftIO $ newIORef $ evSMTCache env
@@ -1017,7 +1038,7 @@ evalRESTWithCache
   -> [Expr] -- ^ Rewrites of the last expression in the path of @rp@
             -- that have been discovered so far
   -> RESTParams OCType
-  -> EvalST [Expr]
+  -> EvalST ([Expr], Bool) -- ^ the rewrites, and whether some rewrite was blocked by a hypothesis
 evalRESTWithCache cacheRef _ ctx acc rp
   | pathExprs <- path rp
   , (e, _)    <- last pathExprs
@@ -1028,12 +1049,12 @@ evalRESTWithCache cacheRef _ ctx acc rp
       { evNewEqualities = S.insert (e, v) (evNewEqualities st)
       , evSMTCache = smtCache
       })
-    return (v : acc)
+    return (v : acc, False)
 
 evalRESTWithCache cacheRef γ ctx acc rp = do
     mexploredTerms <- gets explored
     ebs <- gets evExScope
-    case mexploredTerms of { Nothing -> return acc; Just exploredTerms -> do
+    case mexploredTerms of { Nothing -> return (acc, False); Just exploredTerms -> do
       let (exprs, _) = last (path rp)
       se <- liftIO (shouldExploreTerm ebs exploredTerms exprs)
       if se then do
@@ -1077,23 +1098,24 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
           , explored = explored' st
           }
 
-        acc'' <-
+        (acc'', b1) <-
           if evalIsNewExpr then
             if e' /= exprs && any ((RW ==) . snd) (path rp) then
-              (:[]) <$> eval γ (addConst (exprs, e')) NoRW e'
+              (\x -> ([x], False)) <$> eval γ (addConst (exprs, e')) NoRW e'
             else do
               rp' <- updateRESTParamsPLE rp newEqualities e'
               evalRESTWithCache cacheRef γ (addConst (exprs, e')) acc' rp'
-          else return acc'
+          else return (acc', False)
 
         foldM
-          (\r rw ->
-            evalRESTWithCache cacheRef γ ctx r (updateRESTParamsRW rw)
+          (\(r, b) rw -> do
+            (r', b') <- evalRESTWithCache cacheRef γ ctx r (updateRESTParamsRW rw)
+            return (r', b || b')
           )
-          acc''
+          (acc'', blockedByHyps || b1)
           rws
       else
-        return acc
+        return (acc, False)
     }
   where
     shouldExploreTerm ebs exploredTerms e | Vis.isConc e =
