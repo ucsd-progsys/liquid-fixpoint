@@ -50,4 +50,6 @@ simplify' = PLE.simplify emptyKnowledge emptyICtx
           icNodeRepl = [],
           icEmitted = mempty
         , icInstEqs = mempty
+        , icLemmaSts = Nothing
+        , icRwCids = []
         }
