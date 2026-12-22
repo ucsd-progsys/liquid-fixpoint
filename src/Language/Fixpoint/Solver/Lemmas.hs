@@ -3,60 +3,206 @@
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE PatternGuards #-}
 
--- | Lemmas with hypotheses and non-equational conclusions for REST.
+-- | This module implements instantiation of variables in lemmas.
+--
+-- For instance,
+--
+-- > forall x m0 m1.
+-- >   member x m0 => isMapSubsetOf m0 m1 => lookup x m0 == lookup x m1
+--
+-- This lemma needs to determine how to instantiate @x@, @m0@ and @m1@ before
+-- it can be used. The variables are instantiated by matching the hypotheses and
+-- conclusion against candidate expressions, which are expressions that occur in
+-- the goal or the environment.
+--
+-- The application of a lemma generates new candidate expressions from the
+-- unmatched components of the lemma, which are then matched against other
+-- lemmas.
+--
+-- To ensure that candidates are not generated indefinitely, the generated
+-- sequences of candidate expressions have ordering constraints that ensure the
+-- existence of an well-quasi-ordering that prevents infinite chains.
 --
 -- Lemmas follow the grammar
 --
+-- > lemma := forall var*. bexp
+-- > var := x | y | z | ...
 -- > bexp := bexp => bexp | ECOMP <=> ECOMP | bexp && bexp | ECOMP == ECOMP | ECOMP
 --
 -- where an 'ECOMP' (a component) is any expression whose top-level operator
 -- is none of @==@, @=>@, @<=>@, @&&@.
+--
+-- Components are matched against candidates to discover how to instantiate its
+-- universally quantified variables.
+--
+-- === Lifecycle of a pending lemma
+--
+-- 1. Each lemma in scope starts as a root pending lemma with no instantiated
+--    variables.
+-- 2. When a candidate is found, it is matched against the unmatched components
+--    of each pending lemma that has a component with the same head key and
+--    admits the candidate's polarity.
+--    The original pending lemmas are kept along with the new pending lemmas
+--    with some more variables instantiated by the match.
+-- 3. When the same pending lemma is found through different matching paths,
+--    the ordering constraints of the matches are merged.
+-- 4. When a pending lemma has all of its variables instantiated it becomes an
+--    instantiated lemma. If this is the first time the lemma is instantiated,
+--    it is added to the PLE output and sent to the SMT solver. If it has an
+--    equality conclusion, it is also registered in `lsInstEqs` so that
+--    `evalREST` can use it as a conditional rewrite.
+--
+-- === Polarity of candidates
+--
+-- Equalities are bidirectional. It doesn't matter if we are rewriting
+-- a goal or an hypothesis. The result of the lemma application produces
+-- potentially useful information in both cases. This is not the case for
+-- implications, where the polarity of the candidate expressions matters.
+-- For instance, if our goal is to prove `member x m0`, it doesn't make
+-- sense to apply the lemma like the following in the forward direction,
+-- to derive something from it.
+--
+-- > forall x m0 m1.
+-- >   member x m0 => isMapSubsetOf m0 m1 => member x m1
+--
+-- We would want instead to apply the lemma in the backward direction, to
+-- maybe prove next @member x m00@ and @isMapSubsetOf m00 m0@ for some
+-- map @m00@ that needs to be discovered.
+--
+-- Conversely, if our hypothesis is @member x m0@, then we do want to apply
+-- the lemma in the forward direction, to derive @member x m1@ for some map
+-- @m1@ that is a supermap of @m0@.
+--
+--
+-- === Matching of variables
+--
+-- We consider a lemma schema of the form
+--
+--     forall x y z. H0 => H1 => C
+--
+-- The implementation allows any number of hypotheses, and any number of
+-- variables.
+--
+-- It needs to instantiate the variables @x@, @y@, and @z@ before we can communicate
+-- the application to the solver as @(H0 => H1 => C)[x:=E1, y:=E2, z:=E3]@.
+--
+-- We allow matching of only a subset of the variables. With subsequent matchings
+-- instantiating the remaining variables.
+--
+-- Whenever the candidate expressions can be matched with either side of an
+-- equality lemma, the instantiated variables are recorded, and the partially
+-- instantiated lemma is kept in reserve until other candidate expressions allow
+-- further mathing with other parts of the lemma.
+--
+-- When the lemma is fully instantiated, it is sent to the SMT solver.
+--
+-- When the equality is in the conclusion of the lemma, the sides can be matched
+-- with candidates of any polarity.
+--
+-- When the equality is in the hypotheses of the lemma, the sides can only be
+-- matched with candidates of negative polarity (i.e. hypothesis in our
+-- environment).
+--
+-- When there is no equality in the conclusion of the lemma, the whole conclusion
+-- can be matched with candidates of positive polarity (i.e. our goal).
+--
+-- When there is no equality in the hypotheses of the lemma, the whole hypotheses
+-- can be matched with candidates of negative polarity.
+--
+--
+-- === Candidate expressions
+--
+-- When analyzing subtyping constraints, candidate expressions start containing the
+-- expressions in the goal and the hypotheses. Any subexpressions of a candidate
+-- are also candidates, although the polarity might vary.
+--
+-- When a lemma is fully instantiated, and the conclusion is an equality, the
+-- candidate is rewritten the same as REST does today.
+--
+-- When a lemma is fully instantiated, and the conclusion is not an equality, the
+-- non-matched parts of the lemma are added as candidate expressions with the
+-- polarity corresponding to their location in the lemma.
+--
+--
+-- === Ordering constraints
+--
+-- A newly emitted lemma needs to be given ordering constraints. When the ordering
+-- constraint of a lemma are satisfiable, the unmatched components can be added as
+-- new candidate expressions.
+--
+-- The ordering constraints of a lemma are computed as the union of the refinements
+-- of the matched components.
+--
+-- For instance, if @E1@ and @E2@ are candidates that matched with hypothesis
+-- @H0@ and @H1@, then the ordering constraints of the lemma are
+--
+-- > union (refine c1 E1 C[...]) (refine c2 E2 C[...])
+--
+-- @[...]@ denotes the instantiation of the variables in the lemma, and @c1@ and
+-- @c2@ are the ordering constraints of the candidates @E1@ and @E2@.
+--
+-- Conversely, if @E1@ and @E2@ were matched with the hypothesis @H0@ and the
+-- conclusion @C@, then the ordering constraints of the lemma are
+--
+-- > union (refine c1 E1 H1[...]) (refine c2 E2 H1[...])
+--
+-- When a component is matched with a subexpression @E1@ or @E2@ of a candidate,
+-- the ordering constraints are computed just as described in previous paragraphs
+-- for full expressions. That is, ignoring the context in which they appear for
+-- the sake of the ordering constraints computation.
+--
+-- === Components
+--
+-- A lemma is assembled from components. They can be boolean or non-boolean
+-- expressions, and each component can be matched with candidates to instantiate
+-- variables of the lemma. In the following grammar, @ECOMP@ stands for a
+-- component. Any expression with a top level operation other than @==@, @=>@,
+-- @<=>@, or @&&@ is considered a component.
+--
 module Language.Fixpoint.Solver.Lemmas
-  ( Polarity(..)
-  , EqKind(..)
-  , LemmaLoc(..)
+  ( addLemmas
+  , addOne
+  , lemmaFromExpr
+  , newLemmaState
+  , recordInfo
+  , Polarity(..)
+  , Candidate(..)
+  , Emission(..)
+  , InstLemma(..)
+  , Lemma(..)
+  , LemmaState(..)
+  , OCOps(..)
+
+  -- * Exported for testing
+  , Added
+  , Atom(..)
+  , addCandidate
+  , atomToExpr
+  , Body(..)
   , BodyStep(..)
-  , Side(..)
+  , bodyToExpr
   , ComponentPath(..)
   , Component(..)
-  , Atom(..)
-  , Body(..)
-  , Lemma(..)
-  , isComponent
-  , isEquality
-  , lemmaFromExpr
-  , exprComponents
-  , atomToExpr
-  , bodyToExpr
-  , uncoveredVars
-  , Candidate(..)
-  , PendingLemma(..)
-  , lemmaComponents
-  , admits
-  , initialPending
+  , EqKind(..)
   , HeadKey(..)
   , headKey
-  , OCOps(..)
-  , mergeOC
-  , PendingKey
   , InstKey
-  , InstLemma(..)
-  , LemmaState(..)
-  , Registered(..)
-  , newLemmaState
-  , addLemmas
-  , pendingFor
-  , registerPending
+  , initialPending
+  , isEquality
+  , LemmaLoc(..)
+  , lemmaComponents
+  , mergeOC
   , mkInstLemma
-  , registerInstantiated
-  , Emission(..)
-  , Added
-  , addCandidate
-  , addOne
-  , offerFromLemma
-  , subCandidates
-  , recordInfo
   , newCandidates
+  , offerFromLemma
+  , PendingKey
+  , PendingLemma(..)
+  , pendingFor
+  , Registered(..)
+  , registerPending
+  , registerInstantiated
+  , Side(..)
+  , uncoveredVars
   ) where
 
 import           Language.Fixpoint.Solver.Polarity (Polarity(..))
