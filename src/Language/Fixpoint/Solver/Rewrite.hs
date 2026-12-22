@@ -134,7 +134,8 @@ data InstEq = InstEq
 -- | The outcome of trying to rewrite a subexpression with an 'InstEq'.
 data InstRewrite oc
   = NoInstRewrite      -- ^ the subexpression is not a side of the equality
-  | BlockedByHyps      -- ^ it is, but some hypothesis is not valid (yet)
+  | BlockedByHyps Expr -- ^ it is, with the given rewritten subexpression, but
+                       -- some hypothesis is not valid (yet)
   | InstRewritten Expr oc
 
 -- | Rewrites a subexpression to the other side of an instantiated equality
@@ -156,7 +157,7 @@ getInstRewrite aoc rwArgs c subE (InstEq l r hs)
   where
     go other = do
       valid <- allM (isRWValid rwArgs) hs
-      if not valid then return BlockedByHyps else do
+      if not valid then return (BlockedByHyps other) else do
         c' <- case rwTerminationOpts rwArgs of
           RWTerminationCheckEnabled  -> liftIO $ refine aoc c subE other
           RWTerminationCheckDisabled -> return c
