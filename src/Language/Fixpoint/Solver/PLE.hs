@@ -57,7 +57,7 @@ import Language.REST.ExploredTerms as ExploredTerms
 import Language.REST.RuntimeTerm as RT
 import Language.REST.SMT (withZ3, SolverHandle)
 
-import           Control.Monad (filterM, foldM, forM_, when, replicateM)
+import           Control.Monad (filterM, foldM, forM_, when, replicateM, mapAndUnzipM, (>=>))
 import           Control.Monad.State
 import           Data.Bifunctor (second)
 import qualified Data.HashMap.Strict  as M
@@ -1352,9 +1352,9 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
                   Rewrite.InstRewritten subE' c' -> (Just ((subE, subE'), toE subE', c'), [])
                   Rewrite.BlockedByHyps subE'   -> (Nothing, [toE subE'])
                   Rewrite.NoInstRewrite          -> (Nothing, [])
-          let getInstRWs' s = unzip <$> mapM (getInstRW s) instEqs
-          (instRws, blocked) <- unzip <$> mapM getInstRWs' (subExprs lastExpr)
-          return (Mb.catMaybes (concat instRws), concat (concat blocked))
+          let getInstRWs' s = mapAndUnzipM (getInstRW s) instEqs
+          (instRws, blocked) <- mapAndUnzipM getInstRWs' (subExprs lastExpr)
+          return (concatMap Mb.catMaybes instRws, concat (concat blocked))
         else
           return ([], [])
 
@@ -1761,7 +1761,7 @@ knowledge cfg si = KN
     inRewrites :: Symbol -> Bool
     inRewrites e =
       let
-        symbs = Mb.mapMaybe (\rw -> arEquality rw >>= lhsHead . fst) (concat $ M.elems $ aenvAutoRW aenv)
+        symbs = Mb.mapMaybe (arEquality >=> lhsHead . fst) (concat $ M.elems $ aenvAutoRW aenv)
       in
         e `L.elem` symbs
 
