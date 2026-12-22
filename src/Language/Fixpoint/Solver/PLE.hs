@@ -1095,7 +1095,7 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
       let (exprs, _) = last (path rp)
       se <- liftIO (shouldExploreTerm ebs exploredTerms exprs)
       if se then do
-        (possibleRWs, blockedByHyps) <- getRWs ebs rp
+        (possibleRWs, blockedRWs) <- getRWs ebs rp
         rws <- notVisitedFirst exploredTerms <$>
                  filterM (liftIO . allowedRW ebs rp) possibleRWs
         oldEqualities <- gets evNewEqualities
@@ -1113,15 +1113,15 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
             eqnToAdd = [ (e1, simplify γ ctx e2) | ((e1, e2), _, _) <- rws ]
 
             explored' st =
-              if blockedByHyps then explored st
-              else if isExprRewritable e' && isExprRewritable exprs then
+              if isExprRewritable e' && isExprRewritable exprs then
                 Just $
                   ExploredTerms.insert
                     (Rewrite.convert exprs)
                     (c rp)
                     (S.insert (Rewrite.convert e') $
-                       S.fromList
-                         (map (Rewrite.convert . (\(_, e, _) -> e)) possibleRWs)
+                       S.fromList $
+                         map (Rewrite.convert . (\(_, e, _) -> e)) possibleRWs
+                          ++ [ Rewrite.convert b | b <- blockedRWs, isExprRewritable b ]
                     )
                     (Mb.fromJust $ explored st)
               else Nothing
@@ -1149,7 +1149,7 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
             (r', b') <- evalRESTWithCache cacheRef γ ctx r (updateRESTParamsRW rw)
             return (r', b || b')
           )
-          (acc'', blockedByHyps || b1)
+          (acc'', not (null blockedRWs) || b1)
           rws
       else
         return (acc, False)
@@ -1202,7 +1202,7 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
     getRWs
       :: ExScope
       -> RESTParams OCType
-      -> EvalST ([((Expr, Expr), Expr, OCType)], Bool)
+      -> EvalST ([((Expr, Expr), Expr, OCType)], [Expr])
     getRWs ebs rparams = liftSMT $
       do
         let (lastExpr, termOrdering) = last (path rparams)
@@ -1227,14 +1227,14 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
                        subE
                        ieq
                 pure $ case r of
-                  Rewrite.InstRewritten subE' c' -> (Just ((subE, subE'), toE subE', c'), False)
-                  Rewrite.BlockedByHyps          -> (Nothing, True)
-                  Rewrite.NoInstRewrite          -> (Nothing, False)
+                  Rewrite.InstRewritten subE' c' -> (Just ((subE, subE'), toE subE', c'), [])
+                  Rewrite.BlockedByHyps subE'   -> (Nothing, [toE subE'])
+                  Rewrite.NoInstRewrite          -> (Nothing, [])
           let getInstRWs' s = unzip <$> mapM (getInstRW s) instEqs
           (instRws, blocked) <- unzip <$> mapM getInstRWs' (subExprs lastExpr)
-          return (Mb.catMaybes (concat instRws), or (concat blocked))
+          return (Mb.catMaybes (concat instRws), concat (concat blocked))
         else
-          return ([], False)
+          return ([], [])
 
     addConst (e,e') = if isConstant (knDCs γ) e'
                       then ctx { icSimpl = M.insert e e' $ icSimpl ctx} else ctx
