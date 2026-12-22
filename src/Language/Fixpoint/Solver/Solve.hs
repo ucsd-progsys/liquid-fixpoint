@@ -120,7 +120,7 @@ solverInfo cfg fI
 siKvars :: F.SInfo a -> S.HashSet F.KVar
 siKvars = S.fromList . M.keys . F.ws
 
-doInterpret :: (F.Loc a) =>  Config -> F.SInfo a -> [F.SubcId] -> SolveM a (F.BindEnv a)
+doInterpret :: (F.Loc a) =>  Config -> F.SInfo a -> [F.SubcId] -> SolveM a (F.SInfo a)
 doInterpret cfg fi subcIds = liftIO $ instInterpreter cfg fi (Just subcIds)
 
 --------------------------------------------------------------------------------
@@ -144,11 +144,10 @@ solve_ cfg scope fi s2 wkl = do
   (fi1, res1) <- case resStatus res0 of  {- first run the interpreter -}
     Unsafe _ bads | rewriteAxioms cfg && interpreter cfg -> do
       liftSMT $ smtComment "solve: interpreter"
-      bs <- doInterpret cfg fi (map fst $ mytrace ("before the Interpreter " ++ show (length bads) ++ " constraints remain") bads)
-      let fi1 = fi { F.bs = bs }
-          badCs = lookupCMap (F.cm fi) <$> map fst bads
+      fi1 <- doInterpret cfg fi (map fst $ mytrace ("before the Interpreter " ++ show (length bads) ++ " constraints remain") bads)
+      let badCs = lookupCMap (F.cm fi1) <$> map fst bads
       liftSMT $ smtComment "solve: pos-interpreter check"
-      fmap (fi1,) $ sendConcreteBindingsToSMT F.emptyIBindEnv bs $ \bindingsInSmt ->
+      fmap (fi1,) $ sendConcreteBindingsToSMT F.emptyIBindEnv (F.bs fi1) $ \bindingsInSmt ->
         result scope bindingsInSmt cfg fi1 badCs s3
     _ -> return  (fi, mytrace "all checked before interpreter" res0)
 
@@ -157,12 +156,11 @@ solve_ cfg scope fi s2 wkl = do
       when (save cfg) $
         liftIO $ S.saveSolution cfg ".pre-ple" res1
       liftSMT $ smtComment "solve: ple"
-      bs <- liftSMT $ PLE.instantiate cfg scope fi1 (Just s3) (Just $ map fst bads2)
+      fi2 <- liftSMT $ PLE.instantiate cfg scope fi1 (Just s3) (Just $ map fst bads2)
       -- Check the constraints one last time after PLE
-      let fi2 = fi { F.bs = bs }
-          badsCs2 = lookupCMap (F.cm fi) <$> map fst bads2
+      let badsCs2 = lookupCMap (F.cm fi2) <$> map fst bads2
       liftSMT $ smtComment "solve: pos-ple check"
-      sendConcreteBindingsToSMT F.emptyIBindEnv bs $ \bindingsInSmt ->
+      sendConcreteBindingsToSMT F.emptyIBindEnv (F.bs fi2) $ \bindingsInSmt ->
         result scope bindingsInSmt cfg fi2 badsCs2 s3
     _ -> return $ mytrace "all checked with interpreter" res1
 

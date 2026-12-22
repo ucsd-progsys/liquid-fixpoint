@@ -2,6 +2,11 @@
 
 ## NEXT
 
+- PLE no longer requires bindings to be shared in a tree-like way. When a
+  binding is shared by branches of the constraint trie that split before it,
+  the equalities that PLE finds in each branch go into a copy of the binding
+  for that branch. Before, they crashed PLE
+  [#496](https://github.com/ucsd-progsys/liquid-fixpoint/issues/496)
 - Run cvc5 with `--term-db-mode=relevant`, its default before cvc5 1.3.4
 - Lower the heads of Horn constraints with a fresh value variable, so that
   their binders stay in scope for the kvars

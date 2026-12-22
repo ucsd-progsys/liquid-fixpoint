@@ -75,11 +75,13 @@ mytracepp = notracepp
 --------------------------------------------------------------------------------
 -- | Strengthen Constraint Environments via PLE
 --
--- @instantiate cfg fi subcIds@ yields @F.bs fi@ strengthened with the
--- unfoldings discovered by PLE on the constraints in @subcIds@ (or all
--- constraints if @subcIds == Nothing@).
+-- @instantiate cfg fi subcIds@ yields @fi@ with its bindings strengthened
+-- with the unfoldings discovered by PLE on the constraints in @subcIds@ (or
+-- all constraints if @subcIds == Nothing@). The environments of these
+-- constraints may refer to new copies of the bindings, see
+-- 'strengthenBindsFor'.
 {-# SCC instantiate #-}
-instantiate :: (Loc a) => Config -> S.HashSet Symbol -> SInfo a -> Maybe Solution -> Maybe [SubcId] -> SmtM (BindEnv a)
+instantiate :: (Loc a) => Config -> S.HashSet Symbol -> SInfo a -> Maybe Solution -> Maybe [SubcId] -> SmtM (SInfo a)
 instantiate cfg scope fi' mSol subcIds = do
     let cs = M.filterWithKey
                (\i c -> isPleCstr aEnv i c && maybe True (i `L.elem`) subcIds)
@@ -93,7 +95,8 @@ instantiate cfg scope fi' mSol subcIds = do
                put ctx'
                return res
     liftIO $ savePLEEqualities cfg info sEnv res
-    return $ resSInfo cfg sEnv info res                                     -- 3. STRENGTHEN SInfo using InstRes
+    let info' = resSInfo cfg sEnv info checked res                          -- 3. STRENGTHEN SInfo using InstRes
+    return fi' { bs = bs info', cm = cm info' }
   where
     withRESTSolver :: (Maybe SolverHandle -> SmtM a) -> SmtM a
     withRESTSolver f | all null (M.elems $ aenvAutoRW aEnv) = f Nothing
@@ -102,6 +105,7 @@ instantiate cfg scope fi' mSol subcIds = do
     sEnv = symbolEnv cfg info
     aEnv = ae info
     info = normalize fi'
+    checked = Mb.fromMaybe (M.keys (cm info)) subcIds
 
 savePLEEqualities :: Config -> SInfo a -> SymEnv -> InstRes -> IO ()
 savePLEEqualities cfg info sEnv res = when (save cfg) $ do
@@ -114,7 +118,10 @@ savePLEEqualities cfg info sEnv res = when (save cfg) $ do
       map renderConstraintRewrite constraint_equalities
   where
     equalitiesPerConstraint (cid, c) =
-      (cid, L.sort [ e | i <- elemsIBindEnv (senv c), Just e <- [M.lookup i res] ])
+      (cid, L.sort [ e | i <- elemsIBindEnv (senv c)
+                       , (e, cs) <- M.lookupDefault [] i res
+                       , cid `S.member` cs
+                       ])
     elabParam = ElabParam (solverFlags cfg) "savePLEEqualities" sEnv
     renderConstraintRewrite (cid, eqs) =
       "constraint id" <+> text (show cid ++ ":")
@@ -269,7 +276,7 @@ loopT env ictx delta i res t = case t of
   T.Node []  -> return res
   T.Node [b] -> loopB env ictx delta i res b
   T.Node bs  -> withAssms env ictx delta Nothing (Just t) $ \ictx' -> do
-                  (ictx'', env'', res') <- ple1 env ictx' i res
+                  (ictx'', env'', res') <- ple1 env ictx' i (collectConstraints t) res
                   foldM (loopB env'' ictx'' [] i) res' bs
 
 loopB
@@ -286,7 +293,7 @@ loopB env ictx delta iMb res b = case b of
   T.Bind i t -> loopT env ictx (i:delta) (Just i) res t
   T.Val cid  -> withAssms env ictx delta (Just cid) Nothing $ \ictx' -> do
                   liftIO progressTick
-                  (\(_, _, r) -> r) <$> ple1 env ictx' iMb res
+                  (\(_, _, r) -> r) <$> ple1 env ictx' iMb [cid] res
 
 collectConstraints :: CTrie -> [SubcId]
 collectConstraints = go
@@ -335,8 +342,11 @@ withAssms env ctx delta cidMb mCTrie act = do
 -- It will generate equalities for all function invocations in the candidates
 -- in @ctx@ for which definitions are known. The function definitions are in
 -- @ieKnowl@.
-ple1 :: InstEnv a -> ICtx -> Maybe BindId -> InstRes -> SmtM (ICtx, InstEnv a, InstRes)
-ple1 ie@InstEnv{..} ictx i res = do
+--
+-- The equalities are recorded for the binding @i@ and the constraints @cids@
+-- under the node.
+ple1 :: InstEnv a -> ICtx -> Maybe BindId -> [SubcId] -> InstRes -> SmtM (ICtx, InstEnv a, InstRes)
+ple1 ie@InstEnv{..} ictx i cids res = do
   ctx <- get
   (ictx', env) <- liftIO $ runStateT (evalCandsLoop ieCfg ictx ieKnowl) (ieEvEnv { evKCtx = ctx })
   put $ evKCtx env
@@ -348,7 +358,7 @@ ple1 ie@InstEnv{..} ictx i res = do
            M.unionWith S.union pendings $                            -- pending unfoldings if any
            M.unionWith S.difference (icEquals ictx') (icEquals ictx) -- new equalities only
           )
-  return (ictx', ie { ieEvEnv = env }, updCtxRes res i newEqs)
+  return (ictx', ie { ieEvEnv = env }, updCtxRes res i cids newEqs)
   where
     -- Pending unfoldings (i.e. with undecided guards) are collected only
     -- when we reach a leaf in the Trie, and only if the user asked for them.
@@ -435,13 +445,18 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
 -- | Step 3: @resSInfo@ uses incremental PLE result @InstRes@ to produce the strengthened SInfo
 ----------------------------------------------------------------------------------------------
 
-resSInfo :: Config -> SymEnv -> SInfo a -> InstRes -> BindEnv a
-resSInfo cfg env info res = strengthenBinds info res'
+resSInfo :: Config -> SymEnv -> SInfo a -> [SubcId] -> InstRes -> SInfo a
+resSInfo cfg env info cids res = strengthenBindsFor info cids res'
   where
-    res'     = M.fromList $ zip is ps''
-    ps''     = zipWith (\i -> elaborate (ElabParam (solverFlags cfg) (atLoc dummySpan ("PLE1 " ++ show i)) env)) is ps'
-    ps'      = defuncAny cfg env ps
-    (is, ps) = unzip (M.toList res)
+    res'     = M.fromList $ zip is (regroup ecss ps'')
+    ps''     = zipWith (\i -> elaborate (ElabParam (solverFlags cfg) (atLoc dummySpan ("PLE1 " ++ show i)) env)) iss ps'
+    ps'      = defuncAny cfg env (map fst (concat ecss))
+    iss      = concat [ i <$ ecs | (i, ecs) <- zip is ecss ]
+    (is, ecss) = unzip (M.toList res)
+    regroup (ecs : rest) ps =
+      let (ps1, ps2) = splitAt (length ecs) ps
+       in zipWith (\(_, cs) p -> (p, cs)) ecs ps1 : regroup rest ps2
+    regroup [] _ = []
 
 ----------------------------------------------------------------------------------------------
 -- | @InstEnv@ has the global information needed to do PLE
@@ -484,10 +499,15 @@ data ICtx    = ICtx
   }
 
 ----------------------------------------------------------------------------------------------
--- | @InstRes@ is the final result of PLE; a map from @BindId@ to the equations "known" at that BindId
+-- | @InstRes@ is the final result of PLE; a map from @BindId@ to the equations "known" at that BindId,
+-- each with the constraints for which they hold.
+--
+-- A binding can get several sets of equations when it is shared by
+-- branches of the trie that split before it. Each set then holds only for
+-- the constraints of its branch (#496).
 ----------------------------------------------------------------------------------------------
 
-type InstRes = M.HashMap BindId Expr
+type InstRes = M.HashMap BindId [(Expr, S.HashSet SubcId)]
 
 ----------------------------------------------------------------------------------------------
 -- | @Unfold is the result of running PLE at a single equality;
@@ -504,13 +524,13 @@ equalitiesPred (e1, e2)
   | e1 /= e2 = EEq e1 e2
   | otherwise = PTrue
 
-updCtxRes :: InstRes -> Maybe BindId -> [Expr] -> InstRes
-updCtxRes res iMb = updRes res iMb . pAndNoDedup
+updCtxRes :: InstRes -> Maybe BindId -> [SubcId] -> [Expr] -> InstRes
+updCtxRes res iMb cids = updRes res iMb cids . pAndNoDedup
 
 
-updRes :: InstRes -> Maybe BindId -> Expr -> InstRes
-updRes res (Just i) e = M.insertWith (error "tree-like invariant broken in ple. See https://github.com/ucsd-progsys/liquid-fixpoint/issues/496") i e res
-updRes res  Nothing _ = res
+updRes :: InstRes -> Maybe BindId -> [SubcId] -> Expr -> InstRes
+updRes res (Just i) cids e = M.insertWith (++) i [(e, S.fromList cids)] res
+updRes res  Nothing _    _ = res
 
 ----------------------------------------------------------------------------------------------
 -- | @updCtx env ctx delta cidMb@ adds the assumptions and candidates from @delta@ and @cidMb@

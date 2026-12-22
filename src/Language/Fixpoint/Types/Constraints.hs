@@ -45,6 +45,7 @@ module Language.Fixpoint.Types.Constraints (
   -- , strengthenLhs
   , strengthenHyp
   , strengthenBinds
+  , strengthenBindsFor
 
   -- * Accessing Constraints
   , addIds
@@ -202,6 +203,45 @@ strengthenBinds si m = mapBindEnv f (bs si)
     f i (x, sr, l)   = case M.lookup i m of
                          Nothing -> (x, sr, l)
                          Just e  -> (x, strengthenSortedReft sr e, l)
+
+-- | @strengthenBindsFor si cids m@ strengthens the bindings of @si@ with the
+-- expressions in @m@, for the constraints in @cids@.
+--
+-- Each expression of a binding holds only for the constraints that come with
+-- it. When the expressions of a binding hold for all the constraints in
+-- @cids@ that use the binding, the binding is strengthened in place.
+-- Otherwise, each expression goes into a fresh copy of the binding, which
+-- replaces the binding in the environments of its constraints, and the
+-- other constraints keep the binding as it was (#496).
+strengthenBindsFor
+  :: SInfo a -> [SubcId] -> M.HashMap BindId [(Expr, S.HashSet SubcId)] -> SInfo a
+strengthenBindsFor si cids m =
+    L.foldl' copy (si { bs = strengthenBinds si inPlace }) copied
+  where
+    users = M.fromListWith S.union
+      [ (i, S.singleton c)
+      | c <- cids
+      , Just sc <- [M.lookup c (cm si)]
+      , i <- elemsIBindEnv (senv sc)
+      ]
+
+    (inPlace, copied) = M.foldlWithKey' split (M.empty, []) m
+
+    split (ip, cp) i [(e, cs)]
+      | M.lookupDefault S.empty i users `isSubsetOf` cs = (M.insert i e ip, cp)
+    split (ip, cp) i ecs = (ip, (i, ecs) : cp)
+
+    isSubsetOf a b = all (`S.member` b) (S.toList a)
+
+    copy si' (i, ecs) = L.foldl' (copyFor i) si' ecs
+
+    copyFor i si' (e, cs) =
+      let (x, sr, l) = lookupBindEnv i (bs si')
+          (i', be')  = insertBindEnv x (strengthenSortedReft sr e) l (bs si')
+          swap c     = c { _cenv = insertsIBindEnv [i'] (deleteIBindEnv i (_cenv c)) }
+       in si' { bs = be'
+              , cm = L.foldl' (flip (M.adjust swap)) (cm si') (S.toList cs)
+              }
 
 strengthenSortedReft :: SortedReft -> Expr -> SortedReft
 strengthenSortedReft (RR s (Reft (v, r))) e = RR s (Reft (v, pAnd [r, e]))

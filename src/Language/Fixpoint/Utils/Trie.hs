@@ -9,6 +9,7 @@ module Language.Fixpoint.Utils.Trie
   , fromList
 
     -- * Visitors
+  , values
   , fold
   , foldM
   )
@@ -62,6 +63,13 @@ pathTrie []     v = Node [Val v]
 pathTrie (i:is) v = Node [Bind i (pathTrie is v)]
 
 -------------------------------------------------------------------------------
+-- | The values of the trie, from left to right.
+values :: Trie a -> [a]
+values (Node bs) = concatMap go bs
+  where
+    go (Bind _ t) = values t
+    go (Val v)    = [v]
+
 fold :: (acc -> Path -> a -> acc) -> acc -> Trie a -> acc
 -------------------------------------------------------------------------------
 fold = undefined
