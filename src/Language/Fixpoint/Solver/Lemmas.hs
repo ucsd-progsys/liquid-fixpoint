@@ -603,7 +603,7 @@ registerPending ops pl0 st = case M.lookup (pendingKey pl) (lsPendingSeen st) of
 -- | Instantiates a pending lemma that binds all the variables of the lemma.
 mkInstLemma :: PendingLemma oc -> Maybe (InstKey, InstLemma oc)
 mkInstLemma pl
-  | all (`M.member` bound) (map fst (lemVars lemma)) = Just (key, il)
+  | all ((`M.member` bound) . fst) (lemVars lemma) = Just (key, il)
   | otherwise = Nothing
   where
     lemma = plLemma pl

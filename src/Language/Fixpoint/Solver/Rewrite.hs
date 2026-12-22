@@ -216,9 +216,9 @@ subExprsWith full pol e = (e, pol, id) : inner e
          else []
     inner (EBin op l r) = under keep (\l' -> EBin op l' r) l ++ under keep (EBin op l) r
     inner (PImp l r) =
-      under [flipP pol] (\l' -> PImp l' r) l ++ under keep (PImp l) r
+      under [flipP pol] (`PImp` r) l ++ under keep (PImp l) r
     inner (PIff l r) =
-      under ps (\l' -> PIff l' r) l ++ under ps (PIff l) r
+      under ps (`PIff` r) l ++ under ps (PIff l) r
       where ps = if full then [Pos, Neg] else keep
     inner (PAtom op l r) = under keep (\l' -> PAtom op l' r) l ++ under keep (PAtom op l) r
     inner a@EApp{} =
