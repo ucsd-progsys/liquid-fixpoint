@@ -536,7 +536,7 @@ unmatchedComponents pl =
 
 -- | The state with a root pending lemma (nothing matched) for each lemma.
 newLemmaState :: [Lemma] -> LemmaState oc
-newLemmaState ls = foldl add st0 [ PendingLemma l (Su mempty) [] | l <- ls ]
+newLemmaState ls = L.foldl' add st0 [ PendingLemma l (Su mempty) [] | l <- ls ]
   where
     st0 = LemmaState ls mempty mempty mempty mempty mempty 0 mempty mempty
     add st pl = indexPending (normalizePending pl) st
@@ -549,14 +549,14 @@ newLemmaState ls = foldl add st0 [ PendingLemma l (Su mempty) [] | l <- ls ]
 -- caller must add them again.
 addLemmas :: [Lemma] -> LemmaState oc -> LemmaState oc
 addLemmas ls st =
-  foldl (\s l -> indexPending (normalizePending (PendingLemma l (Su mempty) [])) s)
+  L.foldl' (\s l -> indexPending (normalizePending (PendingLemma l (Su mempty) [])) s)
         st { lsLemmas = lsLemmas st ++ new }
         new
   where new = L.nub [ l | l <- ls, l `notElem` lsLemmas st ]
 
 indexPending :: PendingLemma oc -> LemmaState oc -> LemmaState oc
 indexPending pl st = st
-  { lsPending     = foldl ins (lsPending st) keys
+  { lsPending     = L.foldl' ins (lsPending st) keys
   , lsPendingSeen = M.insert k pl (lsPendingSeen st)
   , lsMaxPending  = max (lsMaxPending st) (M.size (lsPendingSeen st) + 1)
   }
@@ -631,7 +631,7 @@ registerInstantiated ops key il st = case M.lookup key (lsInstantiated st) of
   Nothing -> return
     ( Fresh
     , st { lsInstantiated = M.insert key il (lsInstantiated st)
-         , lsInstEqs = foldl (\m s -> M.insertWith (flip (++)) s [key] m) (lsInstEqs st)
+         , lsInstEqs = L.foldl' (\m s -> M.insertWith (flip (++)) s [key] m) (lsInstEqs st)
                          (maybe [] (\(a, b) -> L.nub [a, b]) (ilEq il)) } )
   Just old -> do
     (ms, ch) <- mergeMatched ops (ilMatched old) (ilMatched il)
