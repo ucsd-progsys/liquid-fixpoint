@@ -241,8 +241,13 @@ bind 2 y : ...
 ```
   forall constraints c, c'.
     if i in c and i in c' then
-      forall 0 <= j < i, j in c and j in c'
+      forall 0 <= j < i, j in c iff j in c'
 ```
+
+That is, if two constraints share a binder `i`, then they must share all binders
+`j` that are less than `i`. This is required for PLE to work the most
+efficiently, but since [#875](https://github.com/ucsd-progsys/liquid-fixpoint/pull/875)
+it is not needed for correctness.
 
 ### LHS
 
