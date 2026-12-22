@@ -352,6 +352,10 @@ withAssms env ctx delta cidMb mCTrie act = do
 --
 -- The equalities are recorded for the binding @i@ and the constraints @cids@
 -- under the node.
+--
+-- The result also contains the lemmas instantiated at the node, which are
+-- added to the equalities of the node (see 'evalCandsLoop'). The state of the
+-- lemmas is kept in the 'ICtx' that is passed down to the children.
 ple1 :: InstEnv a -> ICtx -> Maybe BindId -> [SubcId] -> InstRes -> SmtM (ICtx, InstEnv a, InstRes)
 ple1 ie@InstEnv{..} ictx i cids res = do
   ctx <- get
@@ -381,15 +385,27 @@ evalToSMT msg cfg ctx bs (e1,e2) = toSMT ("evalToSMT:" ++ msg) cfg ctx bs (EEq e
 -- in @ctx@ for which definitions are known. The function definitions are in
 -- @ieKnowl@.
 --
+-- Lemmas with hypotheses or non-equational conclusions (see "Lemmas") are
+-- instantiated along the way. The candidates are matched against the lemmas
+-- kept in 'icLemmaSts', the instantiated lemmas are asserted and recorded in
+-- 'icEmitted', and the equalities among them are available to REST in
+-- 'icInstEqs'. Candidates offered by instantiated lemmas are added to
+-- 'icCands'. Candidates derived from lemmas pass their ordering constraints on
+-- to the expressions they unfold to, so that diverging lemmas stop.
+--
 -- In pseudocode:
 --
 -- > do
+-- >     match the candidates against the lemmas, assert the instantiated
+-- >       lemmas, and add the candidates they offer
 -- >     for every candidate
 -- >         discover equalities,
 -- >         unfold function invocations,
+-- >         rewrite with REST (in the first iteration, and later only
+-- >           where a rewrite was blocked by a hypothesis),
 -- >         update candidates with the unfolded expressions
 -- >     send newly discovered equalities to the SMT solver
--- > until no new equalities are discovered
+-- > until no new equalities are discovered and no candidate changes
 -- >       or the environment becomes inconsistent
 --
 evalCandsLoop :: Config -> ICtx -> Knowledge -> EvalST ICtx
