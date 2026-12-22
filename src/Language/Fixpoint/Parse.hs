@@ -61,6 +61,7 @@ module Language.Fixpoint.Parse (
   , refDefP      -- (Sorted) Refinements with default binder
   , refBindP     -- (Sorted) Refinements with configurable sub-parsers
   , defineP      -- function definition equations (PLE)
+  , lemmaP       -- lemmas (PLE)
   , defineLocalP -- local function definition equations (PLE)
   , matchP       -- measure definition equations (PLE)
 
@@ -142,7 +143,7 @@ import qualified Language.Fixpoint.Misc      as Misc
 import           Language.Fixpoint.Smt.Types
 import           Language.Fixpoint.Types hiding    (mapSort, fi, GInfo(..))
 import qualified Language.Fixpoint.Types     as Types (GInfo(FI))
-import           Text.PrettyPrint.HughesPJ         (text, vcat, (<+>), Doc)
+import           Text.PrettyPrint.HughesPJ         (text, vcat, (<+>), Doc, render)
 
 import Control.Monad.State
 
@@ -1275,6 +1276,13 @@ autoRewriteP = do
                   _ -> error "Expected rewrite rule of the form: LHS = RHS"
   return $ AutoRewrite args lhs rhs
 
+lemmaP :: Parser Lemma
+lemmaP = do
+  xts  <- parens $ sepBy (symBindP sortP) comma
+  _    <- reserved "="
+  o    <- getOffset
+  body <- braces exprP
+  either (\msg -> setOffset o >> fail (render msg)) return (mkLemma xts body)
 
 defineP :: Parser Equation
 defineP = do
@@ -1325,6 +1333,8 @@ data Def a
   | Expand ![(Int,Bool)]
   | Adt  !DataDecl
   | AutoRW !Int !AutoRewrite
+  | Lem !Int !Lemma
+  | LemMap ![(Int,Int)]
   | RWMap ![(Int,Int)]
   deriving (Show, Generic)
   --  Sol of solbind
@@ -1355,6 +1365,8 @@ defP =  Srt   <$> (reserved "sort"         >> colon >> sortP)
     <|> Expand <$> (reserved "expand"      >> pairsP intP boolP)
     <|> Adt    <$> (reserved "data"        >> dataDeclP)
     <|> AutoRW <$> (reserved "autorewrite" >> intP) <*> autoRewriteP
+    <|> Lem    <$> (reserved "lemma"       >> intP) <*> lemmaP
+    <|> LemMap <$> (reserved "lemmas"      >> pairsP intP intP)
     <|> RWMap  <$> (reserved "rewrite"     >> pairsP intP intP)
 
 
@@ -1446,8 +1458,12 @@ defsFInfo defs = {- SCC "defsFI" -} Types.FI cm ws bs lts dts kts qs binfo adts 
                          M.insertWith (++) (fromIntegral cid') [rewrite] map'
                        Nothing ->
                          map'
+    lemmas     = M.fromList         [(i, l)             | Lem i l     <- defs]
+    lemMap     = M.fromListWith (++)
+                   [ (fromIntegral cid', [l]) | LemMap fs <- defs, (cid', i) <- fs
+                                              , Just l <- [M.lookup i lemmas] ]
     cid        = fromJust . sid
-    ae         = AEnv eqs rews expand rwMap
+    ae         = AEnv eqs rews expand rwMap lemMap
     lrws       = LocalRewritesMap $ M.fromList [ (bid, LocalRewrites $ M.fromList rws) | LDef (bid, rws) <- defs ]
     adts       =                    [d                  | Adt d       <- defs]
     -- msg    = show $ "#Lits = " ++ (show $ length consts)

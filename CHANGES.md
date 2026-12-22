@@ -7,6 +7,12 @@
   their binders stay in scope for the kvars
   [#855](https://github.com/ucsd-progsys/liquid-fixpoint/issues/855)
   [#874](https://github.com/ucsd-progsys/liquid-fixpoint/pull/874)
+- Add `lemma` declarations to queries, for lemmas with side conditions or
+  without equalities, like
+  `lemma 1 (x : int, m0 : Map, m1 : Map) = { member x m0 => isMapSubsetOf m0 m1 => member x m1 }`.
+  Lemmas whose variables cannot be instantiated by matching are rejected. PLE
+  does not use them yet
+  [#871](https://github.com/ucsd-progsys/liquid-fixpoint/issues/871)
 
 ## 0.9.6.3.8 (2026-12-01)
 

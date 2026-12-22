@@ -90,6 +90,9 @@ module Language.Fixpoint.Types.Constraints (
   , Rewrite  (..)
   , AutoRewrite (..)
   , dedupAutoRewrites
+  , Lemma (..)
+  , LemmaBody (..)
+  , mkLemma
   , LocalRewritesEnv (..)
   , LocalRewrites (..)
   , lookupRewrite
@@ -991,6 +994,7 @@ data AxiomEnv = AEnv
   , aenvSimpl    :: ![Rewrite]
   , aenvExpand   :: M.HashMap SubcId Bool
   , aenvAutoRW   :: M.HashMap SubcId [AutoRewrite]
+  , aenvLemmas   :: M.HashMap SubcId [Lemma]
   } deriving (Eq, Show, Generic)
 
 newtype LocalRewrites = LocalRewrites (M.HashMap Symbol Expr)
@@ -1010,11 +1014,15 @@ insertRewrites i rws (LocalRewritesMap m) = LocalRewritesMap $ M.insertWith (<>)
 
 
 instance S.Store AutoRewrite
+instance S.Store Lemma
+instance S.Store LemmaBody
 instance S.Store AxiomEnv
 instance S.Store Rewrite
 instance S.Store Equation
 instance S.Store DefinedFuns
 instance NFData AutoRewrite
+instance NFData Lemma
+instance NFData LemmaBody
 instance NFData AxiomEnv
 instance NFData Rewrite
 instance NFData Equation
@@ -1024,15 +1032,16 @@ dedupAutoRewrites :: M.HashMap SubcId [AutoRewrite] -> [AutoRewrite]
 dedupAutoRewrites = Set.toList . Set.unions . map Set.fromList . M.elems
 
 instance Semigroup AxiomEnv where
-  a1 <> a2        = AEnv aenvEqs' aenvSimpl' aenvExpand' aenvAutoRW'
+  a1 <> a2        = AEnv aenvEqs' aenvSimpl' aenvExpand' aenvAutoRW' aenvLemmas'
     where
       aenvEqs'    = aenvEqs a1    <> aenvEqs a2
       aenvSimpl'  = aenvSimpl a1  <> aenvSimpl a2
       aenvExpand' = aenvExpand a1 <> aenvExpand a2
       aenvAutoRW' = aenvAutoRW a1 <> aenvAutoRW a2
+      aenvLemmas' = aenvLemmas a1 <> aenvLemmas a2
 
 instance Monoid AxiomEnv where
-  mempty          = AEnv [] [] (M.fromList []) (M.fromList [])
+  mempty          = AEnv [] [] (M.fromList []) (M.fromList []) (M.fromList [])
   mappend         = (<>)
 
 instance PPrint AxiomEnv where
@@ -1114,7 +1123,96 @@ autoRWToFix autoRW =
       rw         <-  rws
       return $ "rewrite" <+> brackets (text $ show cid ++ " : " ++ show (hash rw))
 
+-- | A lemma @forall lmVars. lmBody@ that PLE could instantiate.
+data Lemma = Lemma
+  { lmVars :: [(Symbol, Sort)]
+  , lmBody :: LemmaBody
+  } deriving (Eq, Ord, Show, Generic)
 
+-- | The expressions in a lemma body are its components: expressions whose
+-- top-level operator is none of @==@, @<=>@, @=>@ or @&&@.
+data LemmaBody
+  = LImp LemmaBody LemmaBody
+  | LAnd [LemmaBody]
+  | LEq Expr Expr
+  | LIff Expr Expr
+  | LComp Expr
+  deriving (Eq, Ord, Show, Generic)
+
+instance Hashable Lemma
+instance Hashable LemmaBody
+
+lemmasToFix :: M.HashMap SubcId [Lemma] -> Doc
+lemmasToFix lemmas =
+  vcat $
+  map fixLemma numbered ++
+  lemmasMapping
+  where
+    numbered = zip (Set.toList $ Set.unions $ map Set.fromList $ M.elems lemmas) [1 :: Int ..]
+    ids      = M.fromList numbered
+
+    fixLemma (lm, i) =
+        text ("lemma " ++ show i)
+        <+> ppArgs (lmVars lm)
+        <+> text "="
+        <+> braces (toFix (bodyExpr (lmBody lm)))
+
+    bodyExpr (LImp b1 b2) = PImp (bodyExpr b1) (bodyExpr b2)
+    bodyExpr (LAnd bs)    = PAnd (map bodyExpr bs)
+    bodyExpr (LEq l r)    = PAtom Eq l r
+    bodyExpr (LIff l r)   = PIff l r
+    bodyExpr (LComp c)    = c
+
+    lemmasMapping = do
+      (cid, lms) <- M.toList lemmas
+      lm         <- lms
+      return $ "lemmas" <+> brackets (text $ show cid ++ " : " ++ show (ids M.! lm))
+
+-- | @mkLemma xs e@ builds the lemma @forall xs. e@, or explains why it cannot
+-- be instantiated by matching its components.
+mkLemma :: [(Symbol, Sort)] -> Expr -> Either Doc Lemma
+mkLemma xts e = do
+  body <- go e
+  let matched = S.unions [ syms c | c <- components body, not (isBareVar c) ]
+  case filter (not . (`S.member` matched)) (map fst xts) of
+    x : _ -> Left $ "The variable" <+> pprint x
+                    <+> "occurs in no component that can be matched"
+    []    -> return (Lemma xts body)
+  where
+    go p = case dropECst p of
+      PImp p1 p2   -> LImp <$> go p1 <*> go p2
+      PAnd ps      -> LAnd <$> mapM go ps
+      PAtom Eq l r -> equality LEq p l r
+      PIff l r     -> equality LIff p l r
+      _ | isBareVar p -> Left $ "The component" <+> pprint p <+> "is a bare variable"
+        | otherwise   -> return (LComp p)
+
+    equality k p l r
+      | not (isComponent l) = notComponent p l
+      | not (isComponent r) = notComponent p r
+      | isBareVar l && isBareVar r =
+          Left $ "Both sides of" <+> pprint p <+> "are bare variables"
+      | otherwise = return (k l r)
+
+    notComponent p s =
+      Left $ "The side" <+> pprint s <+> "of" <+> pprint p <+> "is not a component"
+
+    isComponent s = case dropECst s of
+      PImp{}       -> False
+      PAnd{}       -> False
+      PAtom Eq _ _ -> False
+      PIff{}       -> False
+      _            -> True
+
+    isBareVar c = case dropECst c of
+      EVar x -> x `elem` map fst xts
+      _      -> False
+
+    components (LImp b1 b2) = components b1 ++ components b2
+    components (LAnd bs)    = concatMap components bs
+    components (LEq l r)    = [l, r]
+    components (LIff l r)   = [l, r]
+    components (LComp c)    = [c]
 
 -- eg  SMeasure (f D [x1..xn] e)
 -- for f (D x1 .. xn) = e
@@ -1135,6 +1233,7 @@ instance Fixpoint AxiomEnv where
   toFix axe = vcat ((toFix <$> L.sort (aenvEqs axe)) ++ (toFix <$> L.sort (aenvSimpl axe)))
               $+$ renderExpand (pairdoc <$> L.sort (M.toList $ aenvExpand axe))
               $+$ autoRWToFix (aenvAutoRW axe)
+              $+$ lemmasToFix (aenvLemmas axe)
     where
       pairdoc (x,y) = text $ show x ++ " : " ++ show y
       renderExpand [] = empty

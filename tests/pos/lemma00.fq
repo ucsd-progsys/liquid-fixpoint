@@ -1,0 +1,19 @@
+// Lemmas with side conditions and without equalities in the conclusion (#871)
+
+constant member        : (func(0, [int; Map; bool]))
+constant lookup        : (func(0, [int; Map; int]))
+constant isMapSubsetOf : (func(0, [Map; Map; bool]))
+
+lemma 1 (x : int, m0 : Map, m1 : Map) = { member x m0 => isMapSubsetOf m0 m1 => member x m1 }
+
+lemma 2 (x : int, m0 : Map, m1 : Map) = { member x m0 && isMapSubsetOf m0 m1 => lookup x m0 = lookup x m1 }
+
+lemmas [1 : 1; 1 : 2]
+
+bind 0 x : {v : int | true}
+
+constraint:
+  env [0]
+  lhs {v : int | v = x}
+  rhs {v : int | v = x}
+  id 1 tag []
