@@ -57,7 +57,7 @@ mytracepp = notracepp
 --------------------------------------------------------------------------------
 -- | Strengthen Constraint Environments via PLE
 --------------------------------------------------------------------------------
-instInterpreter :: (Loc a) => Config -> SInfo a -> Maybe [SubcId] -> IO (BindEnv a)
+instInterpreter :: (Loc a) => Config -> SInfo a -> Maybe [SubcId] -> IO (SInfo a)
 instInterpreter cfg fi' subcIds = do
     let cs = M.filterWithKey
                (\i c -> isPleCstr aEnv i c && maybe True (i `L.elem`) subcIds)
@@ -65,11 +65,13 @@ instInterpreter cfg fi' subcIds = do
     let t  = mkCTrie (M.toList cs)                      -- 1. BUILD the Trie
     res   <- withProgress (1 + M.size cs) $
                pleTrie t $ instEnv info cs sEnv         -- 2. TRAVERSE Trie to compute InstRes
-    return $ resSInfo cfg sEnv info res                 -- 3. STRENGTHEN SInfo using InstRes
+    let info' = resSInfo cfg sEnv info checked res      -- 3. STRENGTHEN SInfo using InstRes
+    return fi' { bs = bs info', cm = cm info' }
   where
     sEnv   = symbolEnv cfg info
     aEnv   = ae info
     info   = normalize fi'
+    checked = Mb.fromMaybe (M.keys (cm info)) subcIds
 
 -------------------------------------------------------------------------------
 -- | Step 1a: @instEnv@ sets up the incremental-PLE environment
@@ -107,7 +109,7 @@ loopT env ctx delta i res t = case t of
   T.Node []  -> return res
   T.Node [b] -> loopB env ctx delta i res b
   T.Node bs  -> withAssms env ctx delta Nothing $ \ctx' -> do
-                  (ctx'', res') <- ple1 env ctx' i res
+                  (ctx'', res') <- ple1 env ctx' i (T.values t) res
                   foldM (loopB env ctx'' [] i) res' bs
 
 loopB :: InstEnv a -> ICtx -> Diff -> Maybe BindId -> InstRes -> CBranch -> IO InstRes
@@ -115,7 +117,7 @@ loopB env ctx delta iMb res b = case b of
   T.Bind i t -> loopT env ctx (i:delta) (Just i) res t
   T.Val cid  -> withAssms env ctx delta (Just cid) $ \ctx' -> do
                   progressTick
-                  snd <$> ple1 env ctx' iMb res
+                  snd <$> ple1 env ctx' iMb [cid] res
 
 -- Adds to @ctx@ candidate expressions to unfold from the bindings in @delta@
 -- and the rhs of @cidMb@.
@@ -127,9 +129,12 @@ withAssms env@InstEnv{} ctx delta cidMb act = act $
   updCtx env ctx delta cidMb
 
 -- | @ple1@ performs the PLE at a single "node" in the Trie
-ple1 :: InstEnv a -> ICtx -> Maybe BindId -> InstRes -> IO (ICtx, InstRes)
-ple1 InstEnv{..} ctx i res =
-  updCtxRes res i <$> evalCandsLoop {-anfEnv-} M.empty ctx ieKnowl ieEvEnv
+--
+-- The equalities are recorded for the binding @i@ and the constraints @cids@
+-- under the node.
+ple1 :: InstEnv a -> ICtx -> Maybe BindId -> [SubcId] -> InstRes -> IO (ICtx, InstRes)
+ple1 InstEnv{..} ctx i cids res =
+  updCtxRes res i cids <$> evalCandsLoop {-anfEnv-} M.empty ctx ieKnowl ieEvEnv
 
 evalCandsLoop :: ConstMap -> ICtx -> Knowledge -> EvalEnv -> IO ICtx
 evalCandsLoop ie ictx0 γ env = go ictx0
@@ -183,13 +188,24 @@ wellSorted env = Mb.isJust . checkSortExpr dummySpan env
 -- | Step 3: @resSInfo@ uses incremental PLE result @InstRes@ to produce the strengthened SInfo
 ----------------------------------------------------------------------------------------------
 
-resSInfo :: Config -> SymEnv -> SInfo a -> InstRes -> BindEnv a
-resSInfo cfg env info res = strengthenBinds info res'
+resSInfo :: Config -> SymEnv -> SInfo a -> [SubcId] -> InstRes -> SInfo a
+resSInfo cfg env info cids res = strengthenBindsFor info cids res'
   where
-    res'     = M.fromList $ zip is ps''
-    ps''     = zipWith (\i -> elaborate (ElabParam (solverFlags cfg) (atLoc dummySpan ("PLE1 " ++ show i)) env)) is ps'
-    ps'      = defuncAny cfg env ps
-    (is, ps) = unzip (M.toList res)
+    -- Like @res@, but all of the expressions have been elaborated and defunctionalized.
+    res' = M.fromList $ zipWith (\es (i, ecs) -> (i, zip es (map snd ecs))) ps'' resList
+
+    -- Elaborated and defunctionalized equalities for each binding, in the same order as @resList@.
+    ps'' =
+      zipWith
+        (\(i, _) ->
+          map
+            (elaborate (ElabParam (solverFlags cfg) (atLoc dummySpan ("PLE1 " ++ show i)) env))
+        )
+        resList
+        ps'
+    ps' = defuncAny cfg env (map (map fst . snd) resList)
+
+    resList = M.toList res
 
 ----------------------------------------------------------------------------------------------
 -- | @InstEnv@ has the global information needed to do PLE
@@ -216,10 +232,11 @@ data ICtx    = ICtx
   }
 
 ----------------------------------------------------------------------------------------------
--- | @InstRes@ is the final result of PLE; a map from @BindId@ to the equations "known" at that BindId
+-- | @InstRes@ is the final result of PLE; a map from @BindId@ to the equations "known" at that BindId,
+-- each with the constraints for which they hold (#496).
 ----------------------------------------------------------------------------------------------
 
-type InstRes = M.HashMap BindId Expr
+type InstRes = M.HashMap BindId [(Expr, S.HashSet SubcId)]
 
 ----------------------------------------------------------------------------------------------
 -- | @Unfold is the result of running PLE at a single equality;
@@ -243,15 +260,15 @@ initCtx _   es   = ICtx
 equalitiesPred :: S.HashSet (Expr, Expr) -> [Expr]
 equalitiesPred eqs = [ EEq e1 e2 | (e1, e2) <- S.toList eqs, e1 /= e2 ]
 
-updCtxRes :: InstRes -> Maybe BindId -> ICtx -> (ICtx, InstRes)
-updCtxRes res iMb ctx = (ctx, res')
+updCtxRes :: InstRes -> Maybe BindId -> [SubcId] -> ICtx -> (ICtx, InstRes)
+updCtxRes res iMb cids ctx = (ctx, res')
   where
-    res' = updRes res iMb (pAnd $ equalitiesPred $ icEquals ctx)
+    res' = updRes res iMb cids (pAnd $ equalitiesPred $ icEquals ctx)
 
 
-updRes :: InstRes -> Maybe BindId -> Expr -> InstRes
-updRes res (Just i) e = M.insertWith (error "tree-like invariant broken in ple. See https://github.com/ucsd-progsys/liquid-fixpoint/issues/496") i e res
-updRes res  Nothing _ = res
+updRes :: InstRes -> Maybe BindId -> [SubcId] -> Expr -> InstRes
+updRes res (Just i) cids e = M.insertWith (++) i [(e, S.fromList cids)] res
+updRes res  Nothing _    _ = res
 
 
 ----------------------------------------------------------------------------------------------
