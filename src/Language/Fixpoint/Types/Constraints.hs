@@ -93,6 +93,7 @@ module Language.Fixpoint.Types.Constraints (
   , Lemma (..)
   , LemmaBody (..)
   , mkLemma
+  , lemmaExpr
   , LocalRewritesEnv (..)
   , LocalRewrites (..)
   , lookupRewrite
@@ -1123,14 +1124,13 @@ autoRWToFix autoRW =
       rw         <-  rws
       return $ "rewrite" <+> brackets (text $ show cid ++ " : " ++ show (hash rw))
 
--- | A lemma @forall lmVars. lmBody@ that PLE could instantiate.
+-- | A lemma @forall lmVars. lmBody@ for PLE to instantiate.
 data Lemma = Lemma
   { lmVars :: [(Symbol, Sort)]
   , lmBody :: LemmaBody
   } deriving (Eq, Ord, Show, Generic)
 
--- | The expressions in a lemma body are its components: expressions whose
--- top-level operator is none of @==@, @<=>@, @=>@ or @&&@.
+-- | Its expressions are components: none has @==@, @<=>@, @=>@ or @&&@ on top.
 data LemmaBody
   = LImp LemmaBody LemmaBody
   | LAnd [LemmaBody]
@@ -1155,21 +1155,21 @@ lemmasToFix lemmas =
         text ("lemma " ++ show i)
         <+> ppArgs (lmVars lm)
         <+> text "="
-        <+> braces (toFix (bodyExpr (lmBody lm)))
-
-    bodyExpr (LImp b1 b2) = PImp (bodyExpr b1) (bodyExpr b2)
-    bodyExpr (LAnd bs)    = PAnd (map bodyExpr bs)
-    bodyExpr (LEq l r)    = PAtom Eq l r
-    bodyExpr (LIff l r)   = PIff l r
-    bodyExpr (LComp c)    = c
+        <+> braces (toFix (lemmaExpr (lmBody lm)))
 
     lemmasMapping = do
       (cid, lms) <- M.toList lemmas
       lm         <- lms
       return $ "lemmas" <+> brackets (text $ show cid ++ " : " ++ show (ids M.! lm))
 
--- | @mkLemma xs e@ builds the lemma @forall xs. e@, or explains why it cannot
--- be instantiated by matching its components.
+lemmaExpr :: LemmaBody -> Expr
+lemmaExpr (LImp b1 b2) = PImp (lemmaExpr b1) (lemmaExpr b2)
+lemmaExpr (LAnd bs)    = PAnd (map lemmaExpr bs)
+lemmaExpr (LEq l r)    = PAtom Eq l r
+lemmaExpr (LIff l r)   = PIff l r
+lemmaExpr (LComp c)    = c
+
+-- | Builds @forall xs. e@, or says why it can't be instantiated.
 mkLemma :: [(Symbol, Sort)] -> Expr -> Either Doc Lemma
 mkLemma xts e = do
   case [ x | (x, n) <- count (map fst xts), n > 1 ] of

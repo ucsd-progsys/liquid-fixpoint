@@ -11,7 +11,9 @@
   without equalities, like
   `lemma 1 (x : int, m0 : Map, m1 : Map) = { member x m0 => isMapSubsetOf m0 m1 => member x m1 }`.
   Lemmas whose variables cannot be instantiated by matching are rejected. PLE
-  does not use them yet
+  instantiates the lemmas by matching their hypotheses with hypotheses and
+  their conclusions with goals, and uses the unmatched parts of an instance as
+  new hypotheses or goals when REST's ordering constraints allow it
   [#871](https://github.com/ucsd-progsys/liquid-fixpoint/issues/871)
 
 ## 0.9.6.3.8 (2026-12-01)

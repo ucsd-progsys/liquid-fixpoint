@@ -54,10 +54,10 @@ import Language.REST.ExploredTerms as ExploredTerms
 import Language.REST.RuntimeTerm as RT
 import Language.REST.SMT (withZ3, SolverHandle)
 
-import           Control.Monad (filterM, foldM, forM_, when, replicateM, zipWithM)
+import           Control.Monad (filterM, foldM, forM, forM_, when, replicateM, zipWithM)
 import           Control.Monad.State
 import           Control.Monad.Trans.Maybe
-import           Data.Bifunctor (second)
+import           Data.Bifunctor (first, second)
 import qualified Data.HashMap.Strict  as M
 import qualified Data.HashMap.Lazy  as HashMap.Lazy
 import qualified Data.HashSet         as S
@@ -96,7 +96,8 @@ instantiate cfg scope fi' mSol subcIds = do
     return $ resSInfo cfg sEnv info res                                     -- 3. STRENGTHEN SInfo using InstRes
   where
     withRESTSolver :: (Maybe SolverHandle -> SmtM a) -> SmtM a
-    withRESTSolver f | all null (M.elems $ aenvAutoRW aEnv) = f Nothing
+    withRESTSolver f | all null (M.elems $ aenvAutoRW aEnv)
+                     , all null (M.elems $ aenvLemmas aEnv) = f Nothing
     withRESTSolver f = withZ3 (f . Just)
 
     sEnv = symbolEnv cfg info
@@ -253,6 +254,9 @@ pleTrie t env = loopT env ctx0 diff0 Nothing res0 t
       , icLocalRewritesFlag  = localRewrites  $ ieCfg env
       , icFreshExistentialCounter = 0
       , icInitialLHSs  = mempty
+      , icGoals        = mempty
+      , icLemmaFacts   = mempty
+      , icLemmaCands   = mempty
       }
 
 loopT
@@ -344,6 +348,8 @@ ple1 ie@InstEnv{..} ictx i res = do
       newEqs =
         reconstructExistentials
           (M.intersectionWith S.union (icInitialLHSs ictx) $         -- add original predicates
+           M.unionWith S.union                                       -- new lemma instances
+             (M.unionWith S.difference (icLemmaFacts ictx') (icLemmaFacts ictx)) $
            M.map (S.map equalitiesPred) $                            -- construct equalities
            M.unionWith S.union pendings $                            -- pending unfoldings if any
            M.unionWith S.difference (icEquals ictx') (icEquals ictx) -- new equalities only
@@ -388,9 +394,12 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
                     (scopes, candSets) = unzip $ M.toList $ icCands ictx
                     cands = map S.toList candSets
                 (candss, uss) <- unzip <$> zipWithM (evalCand ictx' i) scopes cands
+                (factss, lcandss) <- unzip <$> mapM (lemmaInstances γ ictx') scopes
                 let noCandidateChanged = all and $ zipWith (zipWith eqCand) candss cands
                     unknownEqs = M.unionWith S.difference (M.fromList (zip scopes uss)) (icEquals ictx)
-                if all null unknownEqs && noCandidateChanged then
+                    newFacts = M.unionWith S.difference (M.fromList (zip scopes factss)) (icLemmaFacts ictx)
+                    newLemmaCands = M.unionWith M.difference (M.fromList (zip scopes lcandss)) (icLemmaCands ictx)
+                if all null unknownEqs && noCandidateChanged && all null newFacts && all null newLemmaCands then
                   return ictx
                 else do
                   ctx' <- gets evKCtx
@@ -399,11 +408,19 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
                           M.mapWithKey
                             (\scope -> S.map $ evalToSMT "evalCandsLoop" cfg ctx' scope)
                             unknownEqs
+                      factsSMT =
+                        S.unions $ M.elems $
+                          M.mapWithKey
+                            (\scope -> S.map $ toSMT "evalCandsLoop lemmas" cfg ctx' scope)
+                            newFacts
                       ictx'' = ictx
                         { icEquals = M.unionWith S.union (icEquals ictx) unknownEqs
-                        , icAssms  = S.filter (not . isTautoPred) eqsSMT
+                        , icAssms  = S.filter (not . isTautoPred) (S.union eqsSMT factsSMT)
+                        , icLemmaFacts = M.unionWith S.union (icLemmaFacts ictx) newFacts
+                        , icLemmaCands = M.unionWith M.union (icLemmaCands ictx) newLemmaCands
                         }
-                  go (ictx'' { icCands = M.fromList $ zip scopes (map (S.fromList . concat) candss) }) (i + 1)
+                  go (ictx'' { icCands = M.unionWith S.union (M.map (S.fromList . M.keys) newLemmaCands) $
+                                           M.fromList $ zip scopes (map (S.fromList . concat) candss) }) (i + 1)
 
     testForInconsistentEnvironment :: EvalST Bool
     testForInconsistentEnvironment =
@@ -481,6 +498,10 @@ data ICtx    = ICtx
   , icFreshExistentialCounter :: Int                 -- ^ Counter to generate fresh names for existentials
   , icInitialLHSs :: M.HashMap ExScope (S.HashSet Expr)
                                                      -- ^ LHS candidates before any unfoldings
+  , icGoals       :: M.HashMap ExScope (S.HashSet Expr) -- ^ RHS of the current constraint
+  , icLemmaFacts  :: M.HashMap ExScope (S.HashSet Expr) -- ^ Lemma instances
+  , icLemmaCands  :: M.HashMap ExScope (M.HashMap Expr (Polarity, OCType))
+                                                     -- ^ Candidates from lemma instances
   }
 
 ----------------------------------------------------------------------------------------------
@@ -540,6 +561,7 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
            , icBindIds = ibinds
            , icFreshExistentialCounter = existentialCounter
            , icInitialLHSs = M.unionWith S.union candsPerExScopeNoRHS (icInitialLHSs ictx)
+           , icGoals = M.fromListWith S.union (take 1 deANFedCands)
            }
     , ebs
     )
@@ -577,6 +599,7 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
     deANFedCands = map (second S.singleton . prenexExistentials) $
       -- We only call 'deANF' if necessary.
       if not (null (getAutoRws ieKnowl cidMb))
+         || not (null (getLemmas ieKnowl cidMb))
          || icExtensionalityFlag ictx
          || icEtaBetaFlag ictx then
         deANF anfBinds cands
@@ -675,6 +698,124 @@ getAutoRws γ mSubcId =
   Mb.fromMaybe [] $ do
     cid <- mSubcId
     M.lookup cid $ knAutoRWs γ
+
+getLemmas :: Knowledge -> Maybe SubcId -> [LemmaInfo]
+getLemmas γ mSubcId =
+  Mb.fromMaybe [] $ do
+    cid <- mSubcId
+    M.lookup cid $ knLemmas γ
+
+-- | Goals are positive and hypotheses negative.
+data Polarity = Pos | Neg | AnyPolarity
+  deriving (Eq, Show)
+
+flipPolarity :: Polarity -> Polarity
+flipPolarity Pos         = Neg
+flipPolarity Neg         = Pos
+flipPolarity AnyPolarity = AnyPolarity
+
+-- | A lemma with fresh variables, and the parts of it that can be matched.
+data LemmaInfo = LemmaInfo
+  { liVars  :: [Symbol]
+  , liFact  :: Expr
+  , liParts :: [(Expr, Polarity)]
+  }
+
+lemmaInfo :: Lemma -> LemmaInfo
+lemmaInfo lm = LemmaInfo
+  { liVars  = map snd xs
+  , liFact  = subst su (lemmaExpr (lmBody lm))
+  , liParts = filter (not . isBare . fst) (parts Pos (lmBody lm))
+  }
+  where
+    xs = [ (x, x `suffixSymbol` "lemma") | (x, _) <- lmVars lm ]
+    su = mkSubst [ (x, EVar x') | (x, x') <- xs ]
+
+    parts p (LImp h c) = parts (flipPolarity p) h ++ parts p c
+    parts p (LAnd bs)  = concatMap (parts p) bs
+    parts p (LEq l r)  = sides p l r
+    parts p (LIff l r) = sides p l r
+    parts p (LComp c)  = [(subst su c, p)]
+
+    sides p l r = [(subst su l, q), (subst su r, q)]
+      where
+        q = if p == Pos then AnyPolarity else p
+
+    isBare e = case dropECst e of
+      EVar x -> x `elem` map snd xs
+      _      -> False
+
+-- | Instantiates the lemmas of the constraint by matching their parts with
+-- candidates. Unmatched parts become new candidates if the ordering
+-- constraints allow it, so this terminates.
+lemmaInstances
+  :: Knowledge
+  -> ICtx
+  -> ExScope
+  -> EvalST (S.HashSet Expr, M.HashMap Expr (Polarity, OCType))
+lemmaInstances γ ictx scope = do
+    oc <- gets evOCAlgebra
+    rs <- forM [ (li, m) | li <- getLemmas γ (icSubcId ictx), m <- matchings li ] $
+      \(li, (su, matched, rest)) -> do
+        newCands <- Mb.catMaybes <$> mapM (newCand oc matched . first (subst su)) rest
+        return (subst su (liFact li), newCands)
+    return (S.fromList (map fst rs), M.fromList (concatMap snd rs))
+  where
+    lemmaCands = M.lookupDefault mempty scope (icLemmaCands ictx)
+
+    cands = M.toList $ M.fromListWith joinPolarity $ concatMap (uncurry polarSubExprs) $
+         [ (Neg, e) | e <- S.toList $ M.lookupDefault mempty scope (icInitialLHSs ictx) ]
+      ++ [ (Pos, e) | e <- S.toList $ M.lookupDefault mempty scope (icGoals ictx) ]
+      ++ [ (p, e) | (e, (p, _)) <- M.toList lemmaCands ]
+
+    joinPolarity p q = if p == q then p else AnyPolarity
+
+    compatible p q = p == AnyPolarity || q == AnyPolarity || p == q
+
+    matchings li = go S.empty [(M.empty, [], liParts li)]
+      where
+        go _ [] = []
+        go seen ((su, matched, rest) : pending)
+          | all (`M.member` su) (liVars li) = (Su su, matched, rest) : go seen pending
+          | otherwise = go seen' (pending ++ next)
+          where
+            unbound = filter (not . (`M.member` su)) (liVars li)
+            next0 =
+              [ (su'', e : matched, before ++ after)
+              | (before, (part, p) : after) <- zip (L.inits rest) (L.tails rest)
+              , (e, q) <- cands
+              , compatible p q
+              , Su su' <- Mb.maybeToList (matchExpr unbound (subst (Su su) part) e)
+              , not (M.null su')
+              , let su'' = M.union su su'
+              ]
+            (seen', next) = L.foldl' keepNew (seen, []) next0
+            keepNew (sn, acc) x@(s', _, _)
+              | s' `S.member` sn = (sn, acc)
+              | otherwise        = (S.insert s' sn, acc ++ [x])
+
+    newCand oc matched (u, p)
+      | isExprRewritable u && all isExprRewritable matched = do
+          cs <- liftIO $ mapM
+                  (\e -> OC.refine oc (ocOf oc e) (Rewrite.convert e) (Rewrite.convert u))
+                  matched
+          let c = if null cs then OC.top oc else foldr1 (OC.union oc) cs
+          sat <- liftIO $ OC.isSat oc c
+          return $ if sat then Just (u, (flipPolarity p, c)) else Nothing
+      | otherwise = return Nothing
+
+    ocOf oc e = maybe (OC.top oc) snd (M.lookup e lemmaCands)
+
+-- | Subexpressions of a candidate, with their polarity.
+polarSubExprs :: Polarity -> Expr -> [(Expr, Polarity)]
+polarSubExprs p e = (e, p) : case e of
+  PAnd es   -> concatMap (polarSubExprs p) es
+  POr es    -> concatMap (polarSubExprs p) es
+  PNot e'   -> polarSubExprs (flipPolarity p) e'
+  PImp a b  -> polarSubExprs (flipPolarity p) a ++ polarSubExprs p b
+  PIff a b  -> polarSubExprs AnyPolarity a ++ polarSubExprs AnyPolarity b
+  ECst e' _ -> polarSubExprs p e'
+  _         -> [ (s, AnyPolarity) | (s, _) <- drop 1 (subExprs e) ]
 
 -- | Discover the equalities in an expression.
 --
@@ -1408,6 +1549,7 @@ data Knowledge = KN
   , knSels              :: !SelectorMap
   , knConsts            :: !ConstDCMap
   , knAutoRWs           :: M.HashMap SubcId [AutoRewrite]
+  , knLemmas            :: M.HashMap SubcId [LemmaInfo]
   , knRWTerminationOpts :: RWTerminationOpts
   }
 
@@ -1448,6 +1590,7 @@ knowledge cfg si = KN
   , knSels                     = Mb.mapMaybe makeSel  sims
   , knConsts                   = Mb.mapMaybe makeCons sims
   , knAutoRWs                  = aenvAutoRW aenv
+  , knLemmas                   = map lemmaInfo <$> aenvLemmas aenv
   , knRWTerminationOpts        =
       if rwTermination cfg
       then RWTerminationCheckEnabled

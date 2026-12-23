@@ -25,6 +25,7 @@ simplify' = PLE.simplify emptyKnowledge emptyICtx
           knSels = [], -- :: !SelectorMap
           knConsts = [], -- :: !ConstDCMap
           knAutoRWs = SM.empty, -- :: M.HashMap SubcId [AutoRewrite]
+          knLemmas = SM.empty,
           knRWTerminationOpts = undefined -- :: RWTerminationOpts
         }
 
@@ -43,5 +44,8 @@ simplify' = PLE.simplify emptyKnowledge emptyICtx
           icLocalRewritesFlag  = False,
           icBindIds = mempty,
           icFreshExistentialCounter = 0,
-          icInitialLHSs = mempty
+          icInitialLHSs = mempty,
+          icGoals = mempty,
+          icLemmaFacts = mempty,
+          icLemmaCands = mempty
         }

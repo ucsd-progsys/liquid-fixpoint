@@ -1,0 +1,21 @@
+// A lemma is not instantiated when a side condition is missing (#871)
+fixpoint "--rewrite"
+
+constant member        : (func(0, [int; Map; bool]))
+constant isMapSubsetOf : (func(0, [Map; Map; bool]))
+
+lemma 1 (x : int, m0 : Map, m1 : Map) = { member x m0 => isMapSubsetOf m0 m1 => member x m1 }
+
+expand [1 : True]
+
+lemmas [1 : 1]
+
+bind 0 a : {v : int | true}
+bind 1 s : {v : Map | member a s}
+bind 2 t : {v : Map | true}
+
+constraint:
+  env [0; 1; 2]
+  lhs {v : int | true}
+  rhs {v : int | member a t}
+  id 1 tag []

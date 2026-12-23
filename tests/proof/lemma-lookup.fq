@@ -1,0 +1,31 @@
+// Lemmas with an equality in the conclusion and side conditions (#871)
+fixpoint "--rewrite"
+
+constant member        : (func(0, [int; Map; bool]))
+constant lookup        : (func(0, [int; Map; int]))
+constant insert        : (func(0, [int; int; Map; Map]))
+constant isMapSubsetOf : (func(0, [Map; Map; bool]))
+
+lemma 1 (x : int, m0 : Map, m1 : Map) = { member x m0 => isMapSubsetOf m0 m1 => lookup x m0 = lookup x m1 }
+lemma 2 (x : int, y : int, v : int, m : Map) = { x /= y => lookup x (insert y v m) = lookup x m }
+
+expand [1 : True; 2 : True]
+
+lemmas [1 : 1; 2 : 2]
+
+bind 0 a : {v : int | true}
+bind 1 b : {v : int | v /= a}
+bind 2 s : {v : Map | member a s}
+bind 3 t : {v : Map | isMapSubsetOf s t}
+
+constraint:
+  env [0; 2; 3]
+  lhs {v : int | v = lookup a s}
+  rhs {v : int | v = lookup a t}
+  id 1 tag []
+
+constraint:
+  env [0; 1; 2]
+  lhs {v : int | v = lookup a (insert b 5 s)}
+  rhs {v : int | v = lookup a s}
+  id 2 tag []
