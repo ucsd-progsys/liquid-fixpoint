@@ -218,6 +218,7 @@ strengthenBindsFor
 strengthenBindsFor si cids m =
     L.foldl' copy (si { bs = strengthenBinds si inPlace }) copied
   where
+    -- The constraints in whose environments a binding is present
     users = M.fromListWith S.union
       [ (i, S.singleton c)
       | c <- cids
@@ -227,14 +228,21 @@ strengthenBindsFor si cids m =
 
     (inPlace, copied) = M.foldlWithKey' split (M.empty, []) m
 
+    -- ip is the map of bindings to modify in place
+    -- cp is the list of bindings to copy
+    --
+    -- A single set of equalities is not enough to modify a binding in place.
+    -- A branch can share the binding and find no equalities for it, and then
+    -- it must not see the equalities of the other branch. See
+    -- tests/neg/T496Leaf.fq.
     split (ip, cp) i [(e, cs)]
-      | M.lookupDefault S.empty i users `isSubsetOf` cs = (M.insert i e ip, cp)
+      | M.lookupDefault S.empty i users `S.isSubsetOf` cs = (M.insert i e ip, cp)
     split (ip, cp) i ecs = (ip, (i, ecs) : cp)
-
-    isSubsetOf a b = all (`S.member` b) (S.toList a)
 
     copy si' (i, ecs) = L.foldl' (copyFor i) si' ecs
 
+    -- Adds a copy of @i@ strengthened with @e@ to the bindings of @si'@, and
+    -- replaces @i@ with the copy in the environment of every constraint in @cs@.
     copyFor i si' (e, cs) =
       let (x, sr, l) = lookupBindEnv i (bs si')
           (i', be')  = insertBindEnv x (strengthenSortedReft sr e) l (bs si')

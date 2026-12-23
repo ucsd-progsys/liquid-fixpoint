@@ -191,15 +191,21 @@ wellSorted env = Mb.isJust . checkSortExpr dummySpan env
 resSInfo :: Config -> SymEnv -> SInfo a -> [SubcId] -> InstRes -> SInfo a
 resSInfo cfg env info cids res = strengthenBindsFor info cids res'
   where
-    res'     = M.fromList $ zip is (regroup ecss ps'')
-    ps''     = zipWith (\i -> elaborate (ElabParam (solverFlags cfg) (atLoc dummySpan ("PLE1 " ++ show i)) env)) iss ps'
-    ps'      = defuncAny cfg env (map fst (concat ecss))
-    iss      = concat [ i <$ ecs | (i, ecs) <- zip is ecss ]
-    (is, ecss) = unzip (M.toList res)
-    regroup (ecs : rest) ps =
-      let (ps1, ps2) = splitAt (length ecs) ps
-       in zipWith (\(_, cs) p -> (p, cs)) ecs ps1 : regroup rest ps2
-    regroup [] _ = []
+    -- Like @res@, but all of the expressions have been elaborated and defunctionalized.
+    res' = M.fromList $ zipWith (\es (i, ecs) -> (i, zip es (map snd ecs))) ps'' resList
+
+    -- Elaborated and defunctionalized equalities for each binding, in the same order as @resList@.
+    ps'' =
+      zipWith
+        (\(i, _) ->
+          map
+            (elaborate (ElabParam (solverFlags cfg) (atLoc dummySpan ("PLE1 " ++ show i)) env))
+        )
+        resList
+        ps'
+    ps' = defuncAny cfg env (map (map fst . snd) resList)
+
+    resList = M.toList res
 
 ----------------------------------------------------------------------------------------------
 -- | @InstEnv@ has the global information needed to do PLE
