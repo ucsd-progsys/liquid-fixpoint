@@ -1172,6 +1172,9 @@ lemmasToFix lemmas =
 -- be instantiated by matching its components.
 mkLemma :: [(Symbol, Sort)] -> Expr -> Either Doc Lemma
 mkLemma xts e = do
+  case [ x | (x, n) <- count (map fst xts), n > 1 ] of
+    x : _ -> Left $ "The variable" <+> pprint x <+> "is bound more than once"
+    []    -> return ()
   body <- go e
   let matched = S.unions [ syms c | c <- components body, not (isBareVar c) ]
   case filter (not . (`S.member` matched)) (map fst xts) of
@@ -1184,18 +1187,20 @@ mkLemma xts e = do
       PAnd ps      -> LAnd <$> mapM go ps
       PAtom Eq l r -> equality LEq p l r
       PIff l r     -> equality LIff p l r
-      _ | isBareVar p -> Left $ "The component" <+> pprint p <+> "is a bare variable"
+      _ | isBareVar p -> Left $ "The component" <+> oneLine p <+> "is a bare variable"
         | otherwise   -> return (LComp p)
 
     equality k p l r
       | not (isComponent l) = notComponent p l
       | not (isComponent r) = notComponent p r
       | isBareVar l && isBareVar r =
-          Left $ "Both sides of" <+> pprint p <+> "are bare variables"
+          Left $ "Both sides of" <+> oneLine p <+> "are bare variables"
       | otherwise = return (k l r)
 
     notComponent p s =
-      Left $ "The side" <+> pprint s <+> "of" <+> pprint p <+> "is not a component"
+      Left $ "The side" <+> oneLine s <+> "of" <+> oneLine p <+> "is not a component"
+
+    oneLine = text . renderStyle (style { mode = OneLineMode }) . pprint
 
     isComponent s = case dropECst s of
       PImp{}       -> False

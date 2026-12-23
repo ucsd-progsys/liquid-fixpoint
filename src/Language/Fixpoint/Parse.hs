@@ -478,6 +478,8 @@ reservedNames = S.fromList
   , "func"
   , "autorewrite"
   , "rewrite"
+  , "lemma"
+  , "lemmas"
   , "lit"
 
   -- reserved words used in liquid haskell
@@ -1276,13 +1278,15 @@ autoRewriteP = do
                   _ -> error "Expected rewrite rule of the form: LHS = RHS"
   return $ AutoRewrite args lhs rhs
 
-lemmaP :: Parser Lemma
-lemmaP = do
+lemmaP :: Int -> Parser Lemma
+lemmaP i = do
   xts  <- parens $ sepBy (symBindP sortP) comma
   _    <- reserved "="
   o    <- getOffset
   body <- braces exprP
-  either (\msg -> setOffset o >> fail (render msg)) return (mkLemma xts body)
+  either (\msg -> setOffset o >> fail (render ("In lemma" <+> text (show i ++ ":") <+> msg)))
+         return
+         (mkLemma xts body)
 
 defineP :: Parser Equation
 defineP = do
@@ -1365,7 +1369,7 @@ defP =  Srt   <$> (reserved "sort"         >> colon >> sortP)
     <|> Expand <$> (reserved "expand"      >> pairsP intP boolP)
     <|> Adt    <$> (reserved "data"        >> dataDeclP)
     <|> AutoRW <$> (reserved "autorewrite" >> intP) <*> autoRewriteP
-    <|> Lem    <$> (reserved "lemma"       >> intP) <*> lemmaP
+    <|> (reserved "lemma" >> intP >>= \i -> Lem i <$> lemmaP i)
     <|> LemMap <$> (reserved "lemmas"      >> pairsP intP intP)
     <|> RWMap  <$> (reserved "rewrite"     >> pairsP intP intP)
 
@@ -1458,12 +1462,13 @@ defsFInfo defs = {- SCC "defsFI" -} Types.FI cm ws bs lts dts kts qs binfo adts 
                          M.insertWith (++) (fromIntegral cid') [rewrite] map'
                        Nothing ->
                          map'
-    lemmas     = M.fromList         [(i, l)             | Lem i l     <- defs]
-    lemMap     = M.fromListWith (++)
-                   [ (fromIntegral cid', [l]) | LemMap fs <- defs, (cid', i) <- fs
-                                              , Just l <- [M.lookup i lemmas] ]
+    lemmas     = Misc.safeFromList
+                   "defs-lemmas"    [(i, l)             | Lem i l     <- defs]
+    lemMap     = M.fromListWith (flip (++))
+                   [ (fromIntegral cid', [Misc.safeLookup ("unknown lemma " ++ show i) i lemmas])
+                   | LemMap fs <- defs, (cid', i) <- fs ]
     cid        = fromJust . sid
-    ae         = AEnv eqs rews expand rwMap lemMap
+    ae         = AEnv eqs rews expand rwMap (lemmas `seq` lemMap)
     lrws       = LocalRewritesMap $ M.fromList [ (bid, LocalRewrites $ M.fromList rws) | LDef (bid, rws) <- defs ]
     adts       =                    [d                  | Adt d       <- defs]
     -- msg    = show $ "#Lits = " ++ (show $ length consts)

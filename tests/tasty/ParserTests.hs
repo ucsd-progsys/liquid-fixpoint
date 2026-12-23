@@ -2,7 +2,7 @@
 
 module ParserTests (tests) where
 
-import Language.Fixpoint.Types (Sort(..), mkLemma, showpp, showFix, toHornSMT)
+import Language.Fixpoint.Types (AxiomEnv(..), FInfo, GInfo(..), Sort(..), mkLemma, showpp, showFix, toHornSMT)
 import qualified Language.Fixpoint.Horn.Parse as Horn
 import Language.Fixpoint.Parse
 import Test.Tasty
@@ -357,10 +357,21 @@ testLemmaP = testGroup "lemmaP"
       "The component b is a bare variable"
   , mkT "bare sides" ["x", "y"] "x = y"
       "Both sides of x == y are bare variables"
+  , mkT "repeated variable" ["x", "x"] "f x = g x"
+      "The variable x is bound more than once"
+  , testCase "print and parse" $
+      aenvLemmas (ae (reparse lemmas)) @?= aenvLemmas (ae lemmas)
   ]
   where
     mkT name xs t expected = testCase name $
-      either (unwords . words . show) (const accepted)
-        (mkLemma (map withSort xs) (doParse' exprP "test" t)) @?= expected
+      either show (const accepted) (mkLemma (map withSort xs) (doParse' exprP "test" t))
+        @?= expected
     accepted = "accepted"
     withSort x = (x, if x `elem` ["m0", "m1"] then FObj "Map" else FInt)
+    reparse fi = rr (showFix (ae fi)) :: FInfo ()
+    lemmas = rr $ unlines
+      [ "constant m : Map"
+      , "lemma 1 (x : int, m0 : Map, m1 : Map) = { member x m0 && isMapSubsetOf m0 m1 => lookup x m0 = lookup x m1 }"
+      , "lemma 2 (x : int) = { (p x <=> ok x) => ok x }"
+      , "lemmas [1 : 1; 1 : 2; 2 : 2]"
+      ] :: FInfo ()
