@@ -987,7 +987,7 @@ evalOneREST γ ctx e | isExprRewritable e = do
       , evRetry = (if blocked then S.insert else S.delete) e (evRetry st)
       }
     return es
-evalOneREST _ _ _ = return []
+evalOneREST γ ctx e = (:[]) <$> eval γ ctx NoRW e
 
 -- The FuncNormal and RWNormal evaluation strategies are used for REST
 -- For example, consider the following function:
@@ -1131,7 +1131,7 @@ isExprRewritable (PAtom _ l r) = isExprRewritable l && isExprRewritable r
 isExprRewritable (EBin _ l r) = isExprRewritable l && isExprRewritable r
 isExprRewritable (ECon _) = True
 isExprRewritable (ESym _) = True
-isExprRewritable (ECst _ _) = True
+isExprRewritable (ECst e _) = isExprRewritable e
 isExprRewritable (PIff e0 e1) = isExprRewritable (PAtom Eq e0 e1)
 isExprRewritable (PImp e0 e1) = isExprRewritable (POr [PNot e0, e1])
 isExprRewritable _ = False
