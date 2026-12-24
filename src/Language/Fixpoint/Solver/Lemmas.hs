@@ -207,9 +207,11 @@ module Language.Fixpoint.Solver.Lemmas
 
 import           Language.Fixpoint.Solver.Polarity (Polarity(..))
 import           Language.Fixpoint.Solver.Rewrite (matchPartial, subExprsPol)
+import           Language.Fixpoint.SortCheck (unifyFast)
 import qualified Data.HashSet as S
+import qualified Data.IntSet as IS
 import           Control.Monad (foldM, forM, zipWithM)
-import           Data.Maybe (fromMaybe)
+import           Data.Maybe (fromMaybe, isJust)
 import           Data.Hashable (Hashable)
 import qualified Data.HashMap.Strict as M
 import qualified Data.List as L
@@ -451,12 +453,14 @@ headKey vs e0 = case dropECst e0 of
 
 -- | The operations on ordering constraints needed to compute the constraints
 -- of lemmas and to merge those of pending and instantiated lemmas. They are
--- monadic because @rest-rewrite@'s are.
+-- monadic because @rest-rewrite@'s are. 'ocSort' is used to check the sorts
+-- of instances.
 data OCOps m oc = OCOps
   { ocNotStronger :: oc -> oc -> m Bool  -- ^ @ocNotStronger a b@: a is weaker or equal than b
   , ocUnion       :: oc -> oc -> m oc
   , ocRefine      :: oc -> Expr -> Expr -> m oc  -- ^ @ocRefine c t u@: @c@ strengthened to permit @t >= u@
   , ocIsSat       :: oc -> m Bool
+  , ocSort        :: Expr -> Maybe Sort  -- ^ the sort of an expression, if known
   }
 
 -- | The merged constraints: the weaker of the two, or their union if none is
@@ -677,6 +681,7 @@ addOne ops cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
         Just su -> do
           let pl' = normalizePending pl { plSubst = su, plMatched = (comp, cand) : plMatched pl }
           case mkInstLemma pl' of
+            Just _ | not (wellSorted (ocSort ops) pl') -> return acc
             Just (k, il) -> do
               (r, st') <- registerInstantiated ops k il st
               if r == Unchanged then return (st', es, cs) else do
@@ -690,6 +695,23 @@ addOne ops cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
                 foldM (\a (c, req) ->
                          if admits req (cdPol cand) then extend cur c a else return a)
                       (st', es, cs) (unmatchedComponents cur)
+
+-- | Whether the variables are bound to expressions of their sorts. Expressions
+-- of unknown sort are accepted. Uninterpreted sorts can be type variables, so
+-- each matches one sort in all the variables. Sets, bags and maps are compared
+-- as arrays, as in the candidates.
+wellSorted :: (Expr -> Maybe Sort) -> PendingLemma oc -> Bool
+wellSorted sortOf pl =
+    isJust (unifyFast False (const (Alts [])) (tuple (sortSubst vars <$> ts)) (tuple ss))
+  where
+    Su su = plSubst pl
+    (ts, ss) = unzip
+      [ (toArrays t, toArrays s)
+      | (x, t) <- lemVars (plLemma pl), Just e <- [M.lookup x su], Just s <- [sortOf e] ]
+    tuple    = L.foldr FFunc boolSort
+    toArrays = coerceSetBagToArray . coerceMapToArray
+    n        = 1 + maximum (0 : IS.toList (foldMap freeSortIndices (ts ++ ss)))
+    vars     = M.fromList (zip (S.toList (foldMap sortSymbols ts)) (FVar <$> [n ..]))
 
 -- | Merges the ordering constraints of a candidate into @lsCandInfo@. The flag
 -- tells whether the stored constraints changed (or were absent).
