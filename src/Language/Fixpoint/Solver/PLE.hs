@@ -706,7 +706,7 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
            , icCands  = M.unionWith (M.unionWith (<>)) candsPolarity (icCands ictx)
            , icSimpl  = icSimpl ictx <> econsts
            , icSubcId = cidMb
-           , icRwCids = maybe (maybe [] collectConstraints mCTrie) pure cidMb
+           , icRwCids = rwCids
            , icANFs   = anfBinds
            , icLRWs   = mconcat $ icLRWs ictx : newLRWs
            , icBindIds = ibinds
@@ -720,6 +720,7 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
     ibinds = insertsIBindEnv delta (icBindIds ictx)
     cands     = rhs:es
     anfBinds  = bs : icANFs ictx
+    rwCids    = maybe (maybe [] collectConstraints mCTrie) pure cidMb
     econsts   = M.fromList $ findConstants ieKnowl es
     ctxEqs    = toSMT "updCtx" ieCfg ieSMT ebs <$> L.nub
                   [ c
@@ -750,8 +751,9 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
       [ (scope, M.singleton e p) | ((scope, s), p) <- zip deANFedCands (Pos : repeat Neg), e <- S.toList s ]
 
     deANFedCands = map (second S.singleton . prenexExistentials) $
-      -- We only call 'deANF' if necessary.
-      if not (null (getAutoRws ieKnowl cidMb))
+      -- We only call 'deANF' if necessary. The decision considers all the
+      -- constraints below the node, which inherit its candidates.
+      if not (all (null . getAutoRws ieKnowl . Just) rwCids)
          || icExtensionalityFlag ictx
          || icEtaBetaFlag ictx then
         deANF anfBinds cands
