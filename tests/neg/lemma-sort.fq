@@ -1,4 +1,5 @@
-// A lemma is only used on expressions of the sorts of its variables (#871)
+// The lemma is about sequences of Foo. It must not be used for b, a
+// sequence of Bar, even though size is polymorphic.
 fixpoint "--rewrite"
 data Foo 0 = [ | foo {} ]
 data Bar 0 = [ | bar {} ]

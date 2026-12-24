@@ -1,10 +1,10 @@
-// A candidate can be found first as a goal and later as a hypothesis (#871)
+// p a is found both as a goal and as a hypothesis, and must keep both
+// roles. The result must not depend on the order of the lemmas.
 fixpoint "--rewrite"
 constant p : (func(0, [int; bool]))
 constant q : (func(0, [int; bool]))
 constant r : (func(0, [int; bool]))
 constant c : (int)
-constant f : (func(0, [int; int]))
 lemma 1 (x : int) = { p x => q x }
 lemma 2 (x : int) = { r x => p x }
 lemma 3 (x : int) = { p x => x = c }

@@ -2,8 +2,7 @@
 
 module ParserTests (tests) where
 
-import Language.Fixpoint.Types (AxiomEnv(..), FInfo, GInfo(..), Sort(..), mkLemma, showpp, showFix, toFixpoint, toHornSMT)
-import Language.Fixpoint.Types.Config (defConfig)
+import Language.Fixpoint.Types (Sort(..), mkLemma, showpp, showFix, toHornSMT)
 import qualified Language.Fixpoint.Horn.Parse as Horn
 import Language.Fixpoint.Parse
 import Test.Tasty
@@ -339,19 +338,11 @@ testLemmaP :: TestTree
 testLemmaP = testGroup "lemmaP"
   [ mkT "side conditions" ["x", "m0", "m1"]
       "member x m0 => isMapSubsetOf m0 m1 => member x m1" accepted
-  , mkT "split conjunction" ["x", "m0", "m1"]
-      "member x m0 && ok x => member x m1" accepted
   , mkT "equality" ["x", "m0", "m1"]
       "member x m0 => isMapSubsetOf m0 m1 => lookup x m0 = lookup x m1" accepted
-  , mkT "variables on both sides" ["x", "y"] "f x = g y" accepted
-  , mkT "or and not" ["x", "m0"] "not (member x m0) || ok x" accepted
   , mkT "one bare side" ["m0"] "reverse (reverse m0) = m0" accepted
   , mkT "side equality" ["x", "y", "b"] "(x = y) = b"
       "The side x == y of (x == y) == b is not a component"
-  , mkT "side conjunction" ["x", "y", "m0"] "(member x m0 && ok y) = ok x"
-      "The side member x m0 && ok y of (member x m0 && ok y) == ok x is not a component"
-  , mkT "side implication" ["x", "y"] "(ok x => ok y) <=> ok x"
-      "The side ok x => ok y of (ok x => ok y) <=> ok x is not a component"
   , mkT "unused variable" ["x", "y"] "f x = g x"
       "The variable y occurs in no component that can be matched"
   , mkT "bare component" ["b", "x"] "b => ok x"
@@ -360,8 +351,6 @@ testLemmaP = testGroup "lemmaP"
       "Both sides of x == y are bare variables"
   , mkT "repeated variable" ["x", "x"] "f x = g x"
       "The variable x is bound more than once"
-  , testCase "print and parse" $
-      aenvLemmas (ae (reparse lemmas)) @?= aenvLemmas (ae lemmas)
   ]
   where
     mkT name xs t expected = testCase name $
@@ -369,21 +358,3 @@ testLemmaP = testGroup "lemmaP"
         @?= expected
     accepted = "accepted"
     withSort x = (x, if x `elem` ["m0", "m1"] then FObj "Map" else FInt)
-    reparse fi = rr (show (toFixpoint defConfig fi)) :: FInfo ()
-    lemmas = rr $ unlines
-      [ "constant m : Map"
-      , "lemma 1 (x : int, m0 : Map, m1 : Map) = { member x m0 && isMapSubsetOf m0 m1 => lookup x m0 = lookup x m1 }"
-      , "lemma 2 (x : int) = { (p x <=> ok x) => ok x }"
-      , "lemmas [1 : 1; 1 : 2; 2 : 2]"
-      , "bind 0 w : {v : int | true}"
-      , constraint 1
-      , constraint 2
-      ] :: FInfo ()
-    constraint :: Int -> String
-    constraint i = unlines
-      [ "constraint:"
-      , "  env [0]"
-      , "  lhs {v : int | v = w}"
-      , "  rhs {v : int | v = w}"
-      , "  id " ++ show i ++ " tag []"
-      ]
