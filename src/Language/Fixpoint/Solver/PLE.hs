@@ -26,6 +26,7 @@ module Language.Fixpoint.Solver.PLE
   , ICtx(..)
   , Knowledge(..)
   , simplify
+  , getCandidates
   )
   where
 
@@ -48,15 +49,26 @@ import           Language.Fixpoint.Solver.Sanitize        (symbolEnv)
 import           Language.Fixpoint.Solver.Simplify
 import           Language.Fixpoint.Solver.Solution (CombinedEnv(..), applyInSortedReft)
 import           Language.Fixpoint.Solver.Rewrite as Rewrite
+import           Language.Fixpoint.Solver.Lemmas (Polarity(Pos, Neg))
+import qualified Language.Fixpoint.Solver.Lemmas as Lemmas
 
 import Language.REST.OCAlgebra as OC
 import Language.REST.ExploredTerms as ExploredTerms
 import Language.REST.RuntimeTerm as RT
 import Language.REST.SMT (withZ3, SolverHandle)
 
-import           Control.Monad (filterM, foldM, forM_, when, replicateM, zipWithM)
+import           Control.Monad
+    ( (>=>)
+    , filterM
+    , foldM
+    , forM
+    , forM_
+    , mapAndUnzipM
+    , when
+    , replicateM
+    , zipWithM
+    )
 import           Control.Monad.State
-import           Control.Monad.Trans.Maybe
 import           Data.Bifunctor (second)
 import qualified Data.HashMap.Strict  as M
 import qualified Data.HashMap.Lazy  as HashMap.Lazy
@@ -175,6 +187,7 @@ instEnv cfg scope info s cs restSolver = do
               , evExScope = []
               , evPendingUnfoldings = mempty
               , evNewEqualities = mempty
+              , evRetry = mempty
               , evSMTCache = mempty
               , evFuel = defFuelCount cfg
               , freshEtaNames = 0
@@ -260,6 +273,10 @@ pleTrie t env = loopT env ctx0 diff0 Nothing res0 t
       , icLocalRewritesFlag  = localRewrites  $ ieCfg env
       , icFreshExistentialCounter = 0
       , icInitialLHSs  = mempty
+      , icEmitted      = mempty
+      , icInstEqs      = mempty
+      , icLemmaSts     = mempty
+      , icRwCids       = []
       }
 
 loopT
@@ -345,6 +362,10 @@ withAssms env ctx delta cidMb mCTrie act = do
 --
 -- The equalities are recorded for the binding @i@ and the constraints @cids@
 -- under the node.
+--
+-- The result also contains the lemmas instantiated at the node, which are
+-- added to the equalities of the node (see 'evalCandsLoop'). The state of the
+-- lemmas is kept in the 'ICtx' that is passed down to the children.
 ple1 :: InstEnv a -> ICtx -> Maybe BindId -> [SubcId] -> InstRes -> SmtM (ICtx, InstEnv a, InstRes)
 ple1 ie@InstEnv{..} ictx i cids res = do
   ctx <- get
@@ -354,6 +375,7 @@ ple1 ie@InstEnv{..} ictx i cids res = do
       newEqs =
         reconstructExistentials
           (M.intersectionWith S.union (icInitialLHSs ictx) $         -- add original predicates
+           M.unionWith S.union (M.unionWith S.difference (icEmitted ictx') (icEmitted ictx)) $ -- instantiated lemmas
            M.map (S.map equalitiesPred) $                            -- construct equalities
            M.unionWith S.union pendings $                            -- pending unfoldings if any
            M.unionWith S.difference (icEquals ictx') (icEquals ictx) -- new equalities only
@@ -373,32 +395,50 @@ evalToSMT msg cfg ctx bs (e1,e2) = toSMT ("evalToSMT:" ++ msg) cfg ctx bs (EEq e
 -- in @ctx@ for which definitions are known. The function definitions are in
 -- @ieKnowl@.
 --
+-- Lemmas with hypotheses or non-equational conclusions (see "Lemmas") are
+-- instantiated along the way. The candidates are matched against the lemmas
+-- kept in 'icLemmaSts', the instantiated lemmas are asserted and recorded in
+-- 'icEmitted', and the equalities among them are available to REST in
+-- 'icInstEqs'. Candidates offered by instantiated lemmas are added to
+-- 'icCands'. Candidates derived from lemmas pass their ordering constraints on
+-- to the expressions they unfold to, so that diverging lemmas stop.
+--
 -- In pseudocode:
 --
 -- > do
+-- >     match the candidates against the lemmas, assert the instantiated
+-- >       lemmas, and add the candidates they offer
 -- >     for every candidate
 -- >         discover equalities,
 -- >         unfold function invocations,
+-- >         rewrite with REST (in the first iteration, and later only
+-- >           where a rewrite was blocked by a hypothesis),
 -- >         update candidates with the unfolded expressions
 -- >     send newly discovered equalities to the SMT solver
--- > until no new equalities are discovered
+-- > until no new equalities are discovered and no candidate changes
 -- >       or the environment becomes inconsistent
 --
 evalCandsLoop :: Config -> ICtx -> Knowledge -> EvalST ICtx
-evalCandsLoop cfg ictx0 γ = go ictx0 0
+evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0 0
   where
+    -- Only lemmas allowed in all the constraints below the node are used, as
+    -- a lemma emitted here is visible to all of them.
+    lemmas = commonLemmas [ autoRewriteLemmas (getAutoRws γ (Just cid)) | cid <- icRwCids ictx0 ]
+
     go :: ICtx -> Int -> EvalST ICtx
     go ictx _ | all null (icCands ictx) = return ictx
-    go ictx i = do
+    go ictx0' i = do
+      ictx <- feedLemmas ictx0'
       inconsistentEnv <- testForInconsistentEnvironment
       if inconsistentEnv
         then return ictx
         else do liftSMT $ SMT.smtAssertDecl $ pAndNoDedup $ S.toList $ icAssms ictx
                 let ictx' = ictx { icAssms = mempty }
-                    (scopes, candSets) = unzip $ M.toList $ icCands ictx
-                    cands = map S.toList candSets
+                    (scopes, candMaps) = unzip $ M.toList $ icCands ictx
+                    candList = map M.toList candMaps
+                    cands = map (map fst) candList
                 (candss, uss) <- unzip <$> zipWithM (evalCand ictx' i) scopes cands
-                let noCandidateChanged = all and $ zipWith (zipWith eqCand) candss cands
+                let noCandidateChanged = and $ zipWith (\rs old -> and (zipWith (eqCand old) rs old)) candss cands
                     unknownEqs = M.unionWith S.difference (M.fromList (zip scopes uss)) (icEquals ictx)
                 if all null unknownEqs && noCandidateChanged then
                   return ictx
@@ -413,14 +453,113 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
                         { icEquals = M.unionWith S.union (icEquals ictx) unknownEqs
                         , icAssms  = S.filter (not . isTautoPred) eqsSMT
                         }
-                  go (ictx'' { icCands = M.fromList $ zip scopes (map (S.fromList . concat) candss) }) (i + 1)
+                  ocA <- gets evOCAlgebra
+                  let ops = lemmaOCOps ocA
+                  lsts <- forM (zip3 scopes candList candss) $ \(scope, cl, css) ->
+                    case M.lookup scope (icLemmaSts ictx'') of
+                      Nothing -> return Nothing
+                      Just st -> Just . (,) scope <$> inheritInfo ops cl css st
+                  go (ictx'' { icCands = M.fromList $ zip scopes (zipWith rebuildCands candList candss)
+                             , icLemmaSts = M.union (M.fromList (Mb.catMaybes lsts)) (icLemmaSts ictx'')
+                             }) (i + 1)
 
+    -- A candidate that evaluates to other expressions (unfolding) passes its
+    -- ordering constraints on to them, refined with the unfolding step as
+    -- REST does along a path. Without this, constraints would be lost on each
+    -- iteration and a diverging lemma would produce candidates forever.
+    -- Only candidates derived from lemmas have constraints to pass, as REST
+    -- only refines after a rewrite.
+    inheritInfo ops cl css st0 =
+      foldM
+        (\st ((old, p), news) -> do
+           minfo <- infoFor ops st old p
+           case minfo of
+             Nothing -> return st
+             Just oc ->
+               if not (S.member old (Lemmas.lsDerived st)) then return st else
+                 foldM (\s n ->
+                          if n == old then return s else do
+                            oc' <- Lemmas.ocRefine ops oc old n
+                            (\s' -> s' { Lemmas.lsDerived = S.insert n (Lemmas.lsDerived s') }) . snd <$> Lemmas.recordInfo ops (n, p) oc' s)
+                       st news)
+        st0 (zip cl css)
+
+
+    -- The candidates of a scope keep one merged polarity, so the constraints
+    -- recorded under any polarity apply to them.
+    infoFor ops st e p =
+      case [ oc | q <- [p, Pos, Neg, Lemmas.Both], Just oc <- [M.lookup (e, q) (Lemmas.lsCandInfo st)] ] of
+        []       -> return Nothing
+        (o : os) -> Just <$> foldM (Lemmas.ocUnion ops) o os
+
+
+    -- Matches the candidates against the lemmas with hypotheses or
+    -- non-equational conclusions and asserts the new instantiations.
+    feedLemmas ictx
+      | null lemmas = return ictx
+      | otherwise = do
+          ctx' <- gets evKCtx
+          ocA <- gets evOCAlgebra
+          let ops = lemmaOCOps ocA
+              top0 = OC.top ocA
+          results <- forM (M.toList (icCands ictx)) $ \(scope, scopeCands) -> do
+            let stOld = M.lookupDefault (Lemmas.newLemmaState lemmas) scope (icLemmaSts ictx)
+                st0 = Lemmas.addLemmas lemmas stOld
+                -- Candidates already fed with the same or weaker constraints
+                -- have been matched against all the lemmas in the state. They
+                -- only need to be fed again if there are new lemmas.
+                lemmasAdded = length (Lemmas.lsLemmas st0) /= length (Lemmas.lsLemmas stOld)
+                -- candidates derived from lemmas keep the constraints
+                -- recorded in the state; the others have none
+                feedTop (s, es, cs) (top, pol) = do
+                  oc <- Mb.fromMaybe top0 <$> infoFor ops s top pol
+                  alreadyFed <- case M.lookup (top, pol) (Lemmas.lsCandInfo stOld) of
+                    Just old | not lemmasAdded, S.member (top, pol) (Lemmas.lsFed stOld) -> Lemmas.ocNotStronger ops old oc
+                    _ -> return False
+                  if alreadyFed then return (s, es, cs) else
+                    foldM (\acc (e, p, _) -> Lemmas.addOne ops (Lemmas.Candidate e p oc) acc)
+                          (s { Lemmas.lsFed = S.insert (top, pol) (Lemmas.lsFed s) }, es, cs)
+                          (getCandidates (M.singleton top pol))
+            (st, es, cs) <- foldM feedTop (st0, [], []) (M.toList scopeCands)
+            let fs = [ emittedFormula il | Lemmas.Emission _ il <- es ]
+                new = M.fromListWith (<>) [ (Lemmas.cdExpr c, Lemmas.cdPol c) | c <- cs ]
+                eqs = S.fromList [ InstEq l r (Lemmas.ilHyps il) | Lemmas.Emission _ il <- es, Just (l, r) <- [Lemmas.ilEq il] ]
+            return (scope, st, S.fromList fs, new, eqs)
+          let lsts' = M.union (M.fromList [ (s, st) | (s, st, _, _, _) <- results ]) (icLemmaSts ictx)
+              newFs = M.fromList [ (s, fs) | (s, _, fs, _, _) <- results, not (S.null fs) ]
+              newCands = M.fromList [ (s, c) | (s, _, _, c, _) <- results, not (M.null c) ]
+              newInstEqs = M.fromList [ (s, eqs) | (s, _, _, _, eqs) <- results, not (S.null eqs) ]
+          let smtFs = S.unions [ S.map (toSMT "lemma" cfg ctx' s) fs | (s, fs) <- M.toList newFs ]
+          return ictx
+            { icLemmaSts = lsts'
+            , icAssms    = S.union (icAssms ictx) (S.filter (not . isTautoPred) smtFs)
+            , icEmitted  = M.unionWith S.union (icEmitted ictx) newFs
+            , icInstEqs  = M.unionWith S.union (icInstEqs ictx) newInstEqs
+            , icCands    = M.unionWith (M.unionWith (<>)) (icCands ictx) newCands
+            }
+
+    -- The ordering constraints operations over the REST algebra. Terms that
+    -- REST cannot represent are not refined.
+    lemmaOCOps :: OCAlgebra OCType RuntimeTerm IO -> Lemmas.OCOps (StateT EvalEnv IO) OCType
+    lemmaOCOps ocA = Lemmas.OCOps
+      { Lemmas.ocNotStronger = \a b -> liftIO (OC.notStrongerThan ocA a b)
+      , Lemmas.ocUnion       = \a b -> return (OC.union ocA a b)
+      , Lemmas.ocRefine      = \c a b ->
+          if isExprRewritable a && isExprRewritable b
+            then liftIO (OC.refine ocA c (Rewrite.convert a) (Rewrite.convert b))
+            else return c
+      , Lemmas.ocIsSat       = liftIO . OC.isSat ocA
+      }
     testForInconsistentEnvironment :: EvalST Bool
     testForInconsistentEnvironment =
       knPredsEvalST γ PFalse
 
-    eqCand [e0] e1 = e0 == e1
-    eqCand _ _ = False
+    rebuildCands cl css = M.fromListWith (<>) [ (e, p) | ((_, p), es) <- zip cl css, e <- es ]
+
+    -- A candidate that evaluates to other existing candidates has not changed
+    -- anything either, which matters for expressions kept by retries.
+    eqCand _ [e0] e1 = e0 == e1
+    eqCand old es _ = not (null es) && all (`elem` old) es
 
     evalCand :: ICtx -> Int -> ExScope -> [Expr] -> EvalST ([[Expr]], S.HashSet (Expr, Expr))
     evalCand ictx i scope es = withExScope scope $ mapM (evalOne γ ictx i) es >>= collectEqs
@@ -486,7 +625,7 @@ data InstEnv a = InstEnv
 
 data ICtx    = ICtx
   { icAssms              :: S.HashSet Pred           -- ^ Equalities converted to SMT format
-  , icCands              :: M.HashMap ExScope (S.HashSet Expr)  -- ^ "Candidates" for unfolding
+  , icCands              :: M.HashMap ExScope (M.HashMap Expr Polarity)  -- ^ "Candidates" for unfolding, with the polarity at which they occur
   , icEquals             :: M.HashMap ExScope EvEqualities      -- ^ Accumulated equalities
   , icSimpl              :: !ConstMap                -- ^ Map of expressions to constants
   , icSubcId             :: Maybe SubcId             -- ^ Current subconstraint ID
@@ -500,8 +639,14 @@ data ICtx    = ICtx
   , icExtensionalityFlag :: Bool                     -- ^ True if the extensionality flag is turned on
   , icLocalRewritesFlag  :: Bool                     -- ^ True if the local rewrites flag is turned on
   , icFreshExistentialCounter :: Int                 -- ^ Counter to generate fresh names for existentials
-  , icInitialLHSs :: M.HashMap ExScope (S.HashSet Expr)
-                                                     -- ^ LHS candidates before any unfoldings
+  , icInitialLHSs :: M.HashMap ExScope (S.HashSet Expr)  -- ^ LHS candidates before any unfoldings
+  , icEmitted :: M.HashMap ExScope (S.HashSet Expr)
+                                                     -- ^ Instantiated lemmas with hypotheses or non-equational conclusions
+  , icLemmaSts :: M.HashMap ExScope (Lemmas.LemmaState OCType)
+                                                     -- ^ State of the lemma engine, shared by the nodes of a path of the trie
+  , icRwCids :: [SubcId]                             -- ^ The constraints below the current node (just the current one at a leaf)
+  , icInstEqs :: M.HashMap ExScope (S.HashSet InstEq)
+                                                     -- ^ Instantiated equality lemmas, used as conditional rewrites by REST
   }
 
 ----------------------------------------------------------------------------------------------
@@ -558,9 +703,10 @@ updCtx
   -> (ICtx, [(Symbol, Sort)])
 updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
     ( ictx { icAssms  = S.fromList ctxEqs
-           , icCands  = M.unionWith S.union candsPerExScope (icCands ictx)
+           , icCands  = M.unionWith (M.unionWith (<>)) candsPolarity (icCands ictx)
            , icSimpl  = icSimpl ictx <> econsts
            , icSubcId = cidMb
+           , icRwCids = rwCids
            , icANFs   = anfBinds
            , icLRWs   = mconcat $ icLRWs ictx : newLRWs
            , icBindIds = ibinds
@@ -574,6 +720,7 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
     ibinds = insertsIBindEnv delta (icBindIds ictx)
     cands     = rhs:es
     anfBinds  = bs : icANFs ictx
+    rwCids    = maybe (maybe [] collectConstraints mCTrie) pure cidMb
     econsts   = M.fromList $ findConstants ieKnowl es
     ctxEqs    = toSMT "updCtx" ieCfg ieSMT ebs <$> L.nub
                   [ c
@@ -600,9 +747,13 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
     -- ebs expects all keys to contain disjoint sets of bindings
     candsPerExScope = M.unionWith S.union candsPerExScopeNoRHS $ M.fromListWith S.union (take 1 deANFedCands)
 
+    candsPolarity = M.fromListWith (M.unionWith (<>)) $ ([], mempty) :
+      [ (scope, M.singleton e p) | ((scope, s), p) <- zip deANFedCands (Pos : repeat Neg), e <- S.toList s ]
+
     deANFedCands = map (second S.singleton . prenexExistentials) $
-      -- We only call 'deANF' if necessary.
-      if not (null (getAutoRws ieKnowl cidMb))
+      -- We only call 'deANF' if necessary. The decision considers all the
+      -- constraints below the node, which inherit its candidates.
+      if not (all (null . getAutoRws ieKnowl . Just) rwCids)
          || icExtensionalityFlag ictx
          || icEtaBetaFlag ictx then
         deANF anfBinds cands
@@ -663,6 +814,10 @@ data EvalEnv = EvalEnv
   , evNewEqualities :: EvEqualities -- ^ Equalities discovered during a traversal of
                                     -- an expression
   , evSMTCache :: M.HashMap Expr Bool -- ^ Whether an expression is valid or its negation
+  , evRetry :: S.HashSet Expr
+      -- ^ Expressions on which REST must run again in later iterations of
+      -- 'evalCandsLoop', because a rewrite was blocked by a hypothesis.
+      -- Updated by 'evalOneREST' from the result of 'evalREST'.
   , evFuel     :: FuelCount
 
   -- Eta expansion feature
@@ -709,20 +864,34 @@ getAutoRws γ mSubcId =
 -- definitions. When REST is in effect, more than one expression might
 -- be returned because expressions can then be rewritten in more than one
 -- way.
+-- REST runs in the first iteration of 'evalCandsLoop'. Expressions where a
+-- rewrite was blocked by a hypothesis are kept in 'evRetry', and REST runs
+-- on them again in later iterations, since the hypothesis can become valid
+-- once new facts are asserted.
 evalOne :: Knowledge -> ICtx -> Int -> Expr -> EvalST [Expr]
-evalOne γ ctx i e
-  | i > 0 || null (getAutoRws γ (icSubcId ctx)) = (:[]) <$> eval γ ctx NoRW e
-evalOne γ ctx _ e | isExprRewritable e = do
+evalOne γ ctx i e = do
+  retry <- gets (S.member e . evRetry)
+  if (i > 0 && not retry) || null (getAutoRws γ (icSubcId ctx))
+    then (:[]) <$> eval γ ctx NoRW e
+    else evalOneREST γ ctx e
+
+evalOneREST :: Knowledge -> ICtx -> Expr -> EvalST [Expr]
+evalOneREST γ ctx e | isExprRewritable e = do
     env <- get
     let oc :: OCAlgebra OCType RuntimeTerm IO
         oc = evOCAlgebra env
         rp = RP (contramap Rewrite.convert oc) [(e, PLE)] constraints
         constraints = OC.top oc
         emptyET = ExploredTerms.empty (EF (OC.union oc) (OC.notStrongerThan oc) (OC.refine oc)) ExploreWhenNeeded
-    es <- evalREST γ ctx rp
-    modify $ \st -> st { explored = Just emptyET }
+    (es0, blocked) <- evalREST γ ctx rp
+    -- the expression is kept so that the blocked rewrite can be retried
+    let es = if blocked && e `notElem` es0 then e : es0 else es0
+    modify $ \st -> st
+      { explored = Just emptyET
+      , evRetry = (if blocked then S.insert else S.delete) e (evRetry st)
+      }
     return es
-evalOne _ _ _ _ = return []
+evalOneREST _ _ _ = return []
 
 -- The FuncNormal and RWNormal evaluation strategies are used for REST
 -- For example, consider the following function:
@@ -921,7 +1090,7 @@ deANF binds = map $ inlineInExpr (`HashMap.Lazy.lookup` bindEnv)
 -- The main difference with 'eval' is that 'evalREST' takes into account
 -- autorewrites.
 --
-evalREST :: Knowledge -> ICtx -> RESTParams OCType -> EvalST [Expr]
+evalREST :: Knowledge -> ICtx -> RESTParams OCType -> EvalST ([Expr], Bool)
 evalREST γ ctx rp = do
   env <- get
   cacheRef <- liftIO $ newIORef $ evSMTCache env
@@ -934,7 +1103,7 @@ evalRESTWithCache
   -> [Expr] -- ^ Rewrites of the last expression in the path of @rp@
             -- that have been discovered so far
   -> RESTParams OCType
-  -> EvalST [Expr]
+  -> EvalST ([Expr], Bool) -- ^ the rewrites, and whether some rewrite was blocked by a hypothesis
 evalRESTWithCache cacheRef _ ctx acc rp
   | pathExprs <- path rp
   , (e, _)    <- last pathExprs
@@ -945,16 +1114,16 @@ evalRESTWithCache cacheRef _ ctx acc rp
       { evNewEqualities = S.insert (e, v) (evNewEqualities st)
       , evSMTCache = smtCache
       })
-    return (v : acc)
+    return (v : acc, False)
 
 evalRESTWithCache cacheRef γ ctx acc rp = do
     mexploredTerms <- gets explored
     ebs <- gets evExScope
-    case mexploredTerms of { Nothing -> return acc; Just exploredTerms -> do
+    case mexploredTerms of { Nothing -> return (acc, False); Just exploredTerms -> do
       let (exprs, _) = last (path rp)
       se <- liftIO (shouldExploreTerm ebs exploredTerms exprs)
       if se then do
-        possibleRWs <- getRWs ebs rp
+        (possibleRWs, blockedRWs) <- getRWs ebs rp
         rws <- notVisitedFirst exploredTerms <$>
                  filterM (liftIO . allowedRW ebs rp) possibleRWs
         oldEqualities <- gets evNewEqualities
@@ -978,8 +1147,9 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
                     (Rewrite.convert exprs)
                     (c rp)
                     (S.insert (Rewrite.convert e') $
-                       S.fromList
-                         (map (Rewrite.convert . (\(_, e, _) -> e)) possibleRWs)
+                       S.fromList $
+                         map (Rewrite.convert . (\(_, e, _) -> e)) possibleRWs
+                          ++ [ Rewrite.convert b | b <- blockedRWs, isExprRewritable b ]
                     )
                     (Mb.fromJust $ explored st)
               else Nothing
@@ -993,23 +1163,24 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
           , explored = explored' st
           }
 
-        acc'' <-
+        (acc'', b1) <-
           if evalIsNewExpr then
             if e' /= exprs && any ((RW ==) . snd) (path rp) then
-              (:[]) <$> eval γ (addConst (exprs, e')) NoRW e'
+              (\x -> ([x], False)) <$> eval γ (addConst (exprs, e')) NoRW e'
             else do
               rp' <- updateRESTParamsPLE rp newEqualities e'
               evalRESTWithCache cacheRef γ (addConst (exprs, e')) acc' rp'
-          else return acc'
+          else return (acc', False)
 
         foldM
-          (\r rw ->
-            evalRESTWithCache cacheRef γ ctx r (updateRESTParamsRW rw)
+          (\(r, b) rw -> do
+            (r', b') <- evalRESTWithCache cacheRef γ ctx r (updateRESTParamsRW rw)
+            return (r', b || b')
           )
-          acc''
+          (acc'', not (null blockedRWs) || b1)
           rws
       else
-        return acc
+        return (acc, False)
     }
   where
     shouldExploreTerm ebs exploredTerms e | Vis.isConc e =
@@ -1053,10 +1224,13 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
     -- * A pair of the rewritten subexpression before and after the rewrite.
     -- * The expression resulting from applying the rewrite to @expr@.
     -- * The ordering constraints after the rewrite.
+    --
+    -- Also tells whether some rewrite by an instantiated lemma was skipped
+    -- because one of its hypotheses is not valid (yet).
     getRWs
       :: ExScope
       -> RESTParams OCType
-      -> EvalST [((Expr, Expr), Expr, OCType)]
+      -> EvalST ([((Expr, Expr), Expr, OCType)], [Expr])
     getRWs ebs rparams = liftSMT $
       do
         let (lastExpr, termOrdering) = last (path rparams)
@@ -1072,20 +1246,23 @@ evalRESTWithCache cacheRef γ ctx acc rp = do
                 (rwArgs ebs)
                 (c rparams)
         if ok then do
-          let autorws = getAutoRws γ (icSubcId ctx)
-              getRW (subE, toE) autorw = do
-                (subE', c') <-
-                  Rewrite.getRewrite
-                    (oc rparams)
-                    (rwArgs ebs)
-                    (c rparams)
-                    subE
-                    autorw
-                pure  ((subE, subE'), toE subE', c')
-          let getRWs' s  = Mb.catMaybes <$> mapM (runMaybeT . getRW s) autorws
-          concat <$> mapM getRWs' (subExprs lastExpr)
+          let instEqs = S.toList $ M.lookupDefault mempty ebs (icInstEqs ctx)
+              getInstRW (subE, toE) ieq = do
+                r <- Rewrite.getInstRewrite
+                       (oc rparams)
+                       (rwArgs ebs)
+                       (c rparams)
+                       subE
+                       ieq
+                pure $ case r of
+                  Rewrite.InstRewritten subE' c' -> (Just ((subE, subE'), toE subE', c'), [])
+                  Rewrite.BlockedByHyps subE'   -> (Nothing, [toE subE'])
+                  Rewrite.NoInstRewrite          -> (Nothing, [])
+          let getInstRWs' s = mapAndUnzipM (getInstRW s) instEqs
+          (instRws, blocked) <- mapAndUnzipM getInstRWs' (subExprs lastExpr)
+          return (concatMap Mb.catMaybes instRws, concat (concat blocked))
         else
-          return []
+          return ([], [])
 
     addConst (e,e') = if isConstant (knDCs γ) e'
                       then ctx { icSimpl = M.insert e e' $ icSimpl ctx} else ctx
@@ -1490,7 +1667,7 @@ knowledge cfg si = KN
     inRewrites :: Symbol -> Bool
     inRewrites e =
       let
-        symbs = Mb.mapMaybe (lhsHead . arLHS) (concat $ M.elems $ aenvAutoRW aenv)
+        symbs = Mb.mapMaybe (arEquality >=> lhsHead . fst) (concat $ M.elems $ aenvAutoRW aenv)
       in
         e `L.elem` symbs
 
@@ -1817,3 +1994,46 @@ prenexExistentials = go
 -- of existential scopes to their bodies.
 reconstructExistentials :: M.HashMap ExScope (S.HashSet Expr) -> [Expr]
 reconstructExistentials m = [ pExist s (pAndNoDedup $ S.toList es) | (s, es) <- M.toList m, not (null es) ]
+
+-- | The subexpressions of the candidates of a scope, with the polarity at
+-- which they occur. This is the input of the lemma engine; candidates are
+-- shared by all the constraints of the scope, and come from 'icCands'.
+getCandidates :: M.HashMap Expr Polarity -> [PolSubExpr]
+getCandidates cands =
+  [ sub
+  | (top, pol) <- M.toList cands
+  , p <- case pol of { Lemmas.Both -> [Pos, Neg]; _ -> [pol] }
+  , sub <- subExprsPol p (fromArrays top)
+  ]
+
+-- | Candidates are elaborated, with sets and bags encoded as arrays, whereas
+-- lemmas are written with the theory symbols (@Set_sub@, @Set_dif@, ...).
+-- The engine matches against the latter.
+fromArrays :: Expr -> Expr
+fromArrays e
+  | stripped == back = e
+  | otherwise        = back
+  where
+    stripped = Vis.stripCasts e
+    back     = unElabFSetBagZ3 stripped
+
+-- | The lemmas of the rewrites, as handled by the lemma engine. The
+-- refinements of the arguments are hypotheses too.
+autoRewriteLemmas :: [AutoRewrite] -> [Lemmas.Lemma]
+autoRewriteLemmas ars =
+  [ l
+  | ar <- ars
+  , let vs = [ (s, sort) | RR sort (Reft (s, _)) <- arArgs ar ]
+        argHyps = [ p | RR _ (Reft (_, p)) <- arArgs ar, not (isTautoPred p) ]
+  , Right ls <- [Lemmas.lemmaFromExpr vs (foldr PImp (arConcl ar) (argHyps ++ arHyps ar))]
+  , l <- ls
+  ]
+
+-- | The implication @(H0 => ... => C)[s]@ of an instantiated lemma.
+emittedFormula :: Lemmas.InstLemma oc -> Expr
+emittedFormula il = foldr PImp (Lemmas.ilConcl il) (Lemmas.ilHyps il)
+
+-- | The lemmas that appear in all the lists.
+commonLemmas :: [[Lemmas.Lemma]] -> [Lemmas.Lemma]
+commonLemmas []       = []
+commonLemmas (l : ls) = [ x | x <- l, all (x `elem`) ls ]

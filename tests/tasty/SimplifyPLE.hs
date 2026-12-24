@@ -43,5 +43,9 @@ simplify' = PLE.simplify emptyKnowledge emptyICtx
           icLocalRewritesFlag  = False,
           icBindIds = mempty,
           icFreshExistentialCounter = 0,
-          icInitialLHSs = mempty
+          icInitialLHSs = mempty,
+          icEmitted = mempty
+        , icInstEqs = mempty
+        , icLemmaSts = mempty
+        , icRwCids = []
         }

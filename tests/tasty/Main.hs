@@ -9,6 +9,7 @@ import qualified SimplifyTests
 import qualified SimplifyKVarTests
 import qualified InterpretTests
 import qualified UndoANFTests
+import qualified LemmaTests
 import Test.Tasty
 
 main :: IO ()
@@ -20,4 +21,5 @@ main = defaultMain $ testGroup "Tests"
   , SimplifyKVarTests.tests
   , InterpretTests.tests
   , UndoANFTests.tests
+  , LemmaTests.tests
   ]
