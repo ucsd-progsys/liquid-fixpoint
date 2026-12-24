@@ -2001,8 +2001,19 @@ getCandidates cands =
   [ sub
   | (top, pol) <- M.toList cands
   , p <- case pol of { Lemmas.Both -> [Pos, Neg]; _ -> [pol] }
-  , sub <- subExprsPol p top
+  , sub <- subExprsPol p (fromArrays top)
   ]
+
+-- | Candidates are elaborated, with sets and bags encoded as arrays, whereas
+-- lemmas are written with the theory symbols (@Set_sub@, @Set_dif@, ...).
+-- The engine matches against the latter.
+fromArrays :: Expr -> Expr
+fromArrays e
+  | stripped == back = e
+  | otherwise        = back
+  where
+    stripped = Vis.stripCasts e
+    back     = unElabFSetBagZ3 stripped
 
 -- | The lemmas of the rewrites, as handled by the lemma engine. The
 -- refinements of the arguments are hypotheses too.
