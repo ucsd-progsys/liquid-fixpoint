@@ -321,6 +321,29 @@ addCandidateTests = testGroup "addCandidate"
   , testCase "pending count is reported" $ do
       (st, _, _) <- addCandidate ops (Candidate (p z) Neg (0 :: Int)) (newLemmaState [mkL [p x] (PAtom Lt x y)])
       lsMaxPending st @?= 2
+  , testCase "variables are only bound to expressions of their sort" $ do
+      let size = EApp (EVar "size")
+          g a b = EApp (EApp (EVar "g") a) b
+          lemma xs c = case lemmaFromExpr xs (PAtom Eq c (ECon (I 0))) of
+                         Right [l] -> l
+                         _         -> error "lemma"
+          sizeOf t = lemma [("s", t)] (size (EVar "s"))
+          gOf = lemma [("x", FObj "t"), ("y", FObj "t")] (g x y)
+          int v = ECst (EVar v) intSort
+          bool v = ECst (EVar v) boolSort
+          emitted ls c = do
+            (_, es, _) <- addCandidate ops (Candidate c Pos (0 :: Int)) (newLemmaState ls)
+            return (length es)
+      ns <- sequence
+        [ emitted [sizeOf intSort] (size (int "a"))
+        , emitted [sizeOf intSort] (size (bool "b"))
+        , emitted [sizeOf (FObj "t")] (size (int "c"))
+        , emitted [gOf] (g (int "a") (int "b"))
+        , emitted [gOf] (g (int "a") (bool "b"))
+        , emitted [sizeOf boolSort, sizeOf intSort] (size (int "a"))
+        , emitted [sizeOf intSort, sizeOf boolSort] (size (int "a"))
+        ]
+      ns @?= [1, 0, 1, 1, 0, 1, 1]
   ]
   where
     mkL hs c = case lemmaFromExpr vs (foldr PImp c hs) of

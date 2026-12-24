@@ -500,6 +500,7 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
       | otherwise = do
           ctx' <- gets evKCtx
           ocA <- gets evOCAlgebra
+          sorts <- gets (seSort . evEnv)
           let ops = lemmaOCOps ocA
               top0 = OC.top ocA
           results <- forM (M.toList (icCands ictx)) $ \(scope, scopeCands) -> do
@@ -517,7 +518,7 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
                     Just old | not lemmasAdded, S.member (top, pol) (Lemmas.lsFed stOld) -> Lemmas.ocNotStronger ops old oc
                     _ -> return False
                   if alreadyFed then return (s, es, cs) else
-                    foldM (\acc (e, p, _) -> Lemmas.addOne ops (Lemmas.Candidate e p oc) acc)
+                    foldM (\acc (e, p, _) -> Lemmas.addOne ops sorts (Lemmas.Candidate e p oc) acc)
                           (s { Lemmas.lsFed = S.insert (top, pol) (Lemmas.lsFed s) }, es, cs)
                           (getCandidates (M.singleton top pol))
             (st, es, cs) <- foldM feedTop (st0, [], []) (M.toList scopeCands)

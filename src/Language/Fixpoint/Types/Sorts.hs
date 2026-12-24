@@ -67,6 +67,7 @@ module Language.Fixpoint.Types.Sorts (
   , bkAbsFun
   , mkPoly
   , sortSymbols
+  , freeSortIndices
   , substSort
   , matchSortsTyVars
 

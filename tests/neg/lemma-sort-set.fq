@@ -1,0 +1,14 @@
+// Like lemma-sort.fq, but undoing the array encoding of the set removes the
+// casts from the candidate (#871)
+fixpoint "--rewrite"
+constant size : (func(1, [(Seq @(0)); int]))
+constant st   : (Set_Set int)
+autorewrite 1 {s : (Seq Foo) | true} = { size s = 0 }
+expand [1 : True]
+rewrite [1 : 1]
+bind 0 b : {v : (Seq Bar) | true}
+constraint:
+  env [0]
+  lhs {v : int | true}
+  rhs {v : int | size b = 0 || Set_mem 3 st}
+  id 1 tag []

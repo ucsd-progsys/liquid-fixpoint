@@ -1,0 +1,29 @@
+// Sets, bags and maps are arrays in the candidates, but not in the sorts of
+// the lemmas (#871)
+fixpoint "--rewrite"
+constant sizeS : (func(1, [(Set_Set @(0)); int]))
+constant sizeB : (func(1, [(Bag_t @(0)); int]))
+constant sizeM : (func(2, [(Map_t @(0) @(1)); int]))
+autorewrite 1 {s : (Set_Set a) | true} = { sizeS s = 0 }
+autorewrite 2 {b : (Bag_t int) | true} = { sizeB b = 0 }
+autorewrite 3 {m : (Map_t int int) | true} = { sizeM m = 0 }
+expand [1 : True; 2 : True; 3 : True]
+rewrite [1 : 1; 2 : 2; 3 : 3]
+bind 0 s : {v : (Set_Set int) | true}
+bind 1 b : {v : (Bag_t int) | true}
+bind 2 m : {v : (Map_t int int) | true}
+constraint:
+  env [0]
+  lhs {v : int | true}
+  rhs {v : int | sizeS s = 0}
+  id 1 tag []
+constraint:
+  env [1]
+  lhs {v : int | true}
+  rhs {v : int | sizeB b = 0}
+  id 2 tag []
+constraint:
+  env [2]
+  lhs {v : int | true}
+  rhs {v : int | sizeM m = 0}
+  id 3 tag []
