@@ -50,6 +50,7 @@ sanitize cfg =       banIrregularData
          >=>         banMixedRhs
          >=>         banQualifFreeVars cfg
          >=>         banConstraintFreeVars cfg
+         >=>         banLemmaFreeVars cfg
          >=> Misc.fM addLiterals
          >=> Misc.fM (eliminateEta cfg)
 
@@ -307,6 +308,19 @@ cNoFreeVars fi knownSym c = if S.null fv then Nothing else Just (S.toList fv)
 
 badCs :: Misc.ListNE (F.SimpC a, [F.Symbol]) -> E.Error
 badCs = E.catErrors . map (E.errFreeVarInConstraint . Bifunctor.first F.subcId)
+
+banLemmaFreeVars :: Config -> F.SInfo a -> SanitizeM (F.SInfo a)
+banLemmaFreeVars cfg fi = Misc.applyNonNull (Right fi) (Left . badLemmas) bads
+  where
+    bads = [ (l, xs) | l <- L.nub (concat (M.elems (F.aenvLemmas (F.ae fi))))
+                     , let xs = free l, not (null xs) ]
+    free l = filter (not . known cfg fi) $ S.toList $
+               F.syms (F.lemmaExpr (F.lmBody l)) `S.difference` S.fromList (map fst (F.lmVars l))
+
+badLemmas :: Misc.ListNE (F.Lemma, [F.Symbol]) -> E.Error
+badLemmas ls = E.catErrors
+  [ E.err F.dummySpan $ "Unknown names" <+> F.pprint xs <+> "in lemma" <+> F.pprint (F.lemmaExpr (F.lmBody l))
+  | (l, xs) <- ls ]
 
 --------------------------------------------------------------------------------
 -- | check that every DataDecl is regular

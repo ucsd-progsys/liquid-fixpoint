@@ -47,5 +47,6 @@ simplify' = PLE.simplify emptyKnowledge emptyICtx
           icInitialLHSs = mempty,
           icGoals = mempty,
           icLemmaFacts = mempty,
-          icLemmaCands = mempty
+          icLemmaCands = mempty,
+          icLemmaState = mempty
         }

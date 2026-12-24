@@ -94,6 +94,7 @@ module Language.Fixpoint.Types.Constraints (
   , LemmaBody (..)
   , mkLemma
   , lemmaExpr
+  , isBareVarOf
   , LocalRewritesEnv (..)
   , LocalRewrites (..)
   , lookupRewrite
@@ -1169,6 +1170,12 @@ lemmaExpr (LEq l r)    = PAtom Eq l r
 lemmaExpr (LIff l r)   = PIff l r
 lemmaExpr (LComp c)    = c
 
+-- | Whether an expression is just one of the given variables.
+isBareVarOf :: [Symbol] -> Expr -> Bool
+isBareVarOf xs e = case dropECst e of
+  EVar x -> x `elem` xs
+  _      -> False
+
 -- | Builds @forall xs. e@, or says why it can't be instantiated.
 mkLemma :: [(Symbol, Sort)] -> Expr -> Either Doc Lemma
 mkLemma xts e = do
@@ -1209,9 +1216,7 @@ mkLemma xts e = do
       PIff{}       -> False
       _            -> True
 
-    isBareVar c = case dropECst c of
-      EVar x -> x `elem` map fst xts
-      _      -> False
+    isBareVar = isBareVarOf (map fst xts)
 
     components (LImp b1 b2) = components b1 ++ components b2
     components (LAnd bs)    = concatMap components bs

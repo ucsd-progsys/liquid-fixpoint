@@ -1,0 +1,14 @@
+// A lemma is only used on expressions of the sorts of its variables (#871)
+fixpoint "--rewrite"
+data Foo 0 = [ | foo {} ]
+data Bar 0 = [ | bar {} ]
+constant size : (func(1, [(Seq @(0)); int]))
+lemma 1 (s : (Seq Foo)) = { size s = 0 }
+expand [1 : True]
+lemmas [1 : 1]
+bind 0 b : {v : (Seq Bar) | true}
+constraint:
+  env [0]
+  lhs {v : int | true}
+  rhs {v : int | size b = 0}
+  id 1 tag []

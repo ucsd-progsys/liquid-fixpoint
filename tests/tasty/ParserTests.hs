@@ -2,7 +2,8 @@
 
 module ParserTests (tests) where
 
-import Language.Fixpoint.Types (AxiomEnv(..), FInfo, GInfo(..), Sort(..), mkLemma, showpp, showFix, toHornSMT)
+import Language.Fixpoint.Types (AxiomEnv(..), FInfo, GInfo(..), Sort(..), mkLemma, showpp, showFix, toFixpoint, toHornSMT)
+import Language.Fixpoint.Types.Config (defConfig)
 import qualified Language.Fixpoint.Horn.Parse as Horn
 import Language.Fixpoint.Parse
 import Test.Tasty
@@ -368,10 +369,21 @@ testLemmaP = testGroup "lemmaP"
         @?= expected
     accepted = "accepted"
     withSort x = (x, if x `elem` ["m0", "m1"] then FObj "Map" else FInt)
-    reparse fi = rr (showFix (ae fi)) :: FInfo ()
+    reparse fi = rr (show (toFixpoint defConfig fi)) :: FInfo ()
     lemmas = rr $ unlines
       [ "constant m : Map"
       , "lemma 1 (x : int, m0 : Map, m1 : Map) = { member x m0 && isMapSubsetOf m0 m1 => lookup x m0 = lookup x m1 }"
       , "lemma 2 (x : int) = { (p x <=> ok x) => ok x }"
       , "lemmas [1 : 1; 1 : 2; 2 : 2]"
+      , "bind 0 w : {v : int | true}"
+      , constraint 1
+      , constraint 2
       ] :: FInfo ()
+    constraint :: Int -> String
+    constraint i = unlines
+      [ "constraint:"
+      , "  env [0]"
+      , "  lhs {v : int | v = w}"
+      , "  rhs {v : int | v = w}"
+      , "  id " ++ show i ++ " tag []"
+      ]

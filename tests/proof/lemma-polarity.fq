@@ -1,0 +1,18 @@
+// A candidate can be found first as a goal and later as a hypothesis (#871)
+fixpoint "--rewrite"
+constant p : (func(0, [int; bool]))
+constant q : (func(0, [int; bool]))
+constant r : (func(0, [int; bool]))
+constant c : (int)
+constant f : (func(0, [int; int]))
+lemma 1 (x : int) = { p x => q x }
+lemma 2 (x : int) = { r x => p x }
+lemma 3 (x : int) = { p x => x = c }
+expand [1 : True]
+lemmas [1 : 3; 1 : 2; 1 : 1]
+bind 0 a : {v : int | r v}
+constraint:
+  env [0]
+  lhs {v : int | true}
+  rhs {v : int | q a && a = c}
+  id 1 tag []

@@ -1465,8 +1465,11 @@ defsFInfo defs = {- SCC "defsFI" -} Types.FI cm ws bs lts dts kts qs binfo adts 
     lemmas     = Misc.safeFromList
                    "defs-lemmas"    [(i, l)             | Lem i l     <- defs]
     lemMap     = M.fromListWith (flip (++))
-                   [ (fromIntegral cid', [Misc.safeLookup ("unknown lemma " ++ show i) i lemmas])
+                   [ (knownCid (fromIntegral cid'), [Misc.safeLookup ("unknown lemma " ++ show i) i lemmas])
                    | LemMap fs <- defs, (cid', i) <- fs ]
+    knownCid c
+      | M.member c cm = c
+      | otherwise     = Misc.errorstar ("lemmas: unknown constraint " ++ show c)
     cid        = fromJust . sid
     ae         = AEnv eqs rews expand rwMap (lemmas `seq` lemMap)
     lrws       = LocalRewritesMap $ M.fromList [ (bid, LocalRewrites $ M.fromList rws) | LDef (bid, rws) <- defs ]
