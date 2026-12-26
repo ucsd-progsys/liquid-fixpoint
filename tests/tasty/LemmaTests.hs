@@ -7,7 +7,6 @@ import qualified Language.Fixpoint.Solver.Lemmas as Lemmas
 import Language.Fixpoint.Solver.Rewrite (subExprs, subExprsPol, matchPartial)
 import Language.Fixpoint.Solver.PLE (ICtx(..), getCandidates)
 import qualified Data.HashMap.Strict as M
-import Language.Fixpoint.SortCheck (exprSortMaybe)
 import Language.Fixpoint.Types
 import Language.Fixpoint.Parse (autoRewriteP, doParse')
 import Test.Tasty
@@ -284,9 +283,9 @@ lemmaStateTests = testGroup "LemmaState"
       Right [l] -> l
       _         -> error "lemma"
     ops :: OCOps IO Int
-    ops = OCOps (\a b -> return (a <= b)) (\a b -> return (max a b)) (\c _ _ -> return c) (const (return True)) exprSortMaybe
+    ops = OCOps (\a b -> return (a <= b)) (\a b -> return (max a b)) (\c _ _ -> return c) (const (return True))
     setOps :: OCOps IO [Int]
-    setOps = OCOps (\a b -> return (all (`elem` b) a && a == b)) (\a b -> return (a ++ b)) (\c _ _ -> return c) (const (return True)) exprSortMaybe
+    setOps = OCOps (\a b -> return (all (`elem` b) a && a == b)) (\a b -> return (a ++ b)) (\c _ _ -> return c) (const (return True))
     firstLemma ls = case ls of { (l:_) -> l; [] -> error "no lemma" }
 
 firstPending :: Lemma -> Candidate oc -> PendingLemma oc
@@ -332,24 +331,26 @@ addCandidateTests = testGroup "addCandidate"
           gOf = lemma [("x", FObj "t"), ("y", FObj "t")] (g x y)
           int v = ECst (EVar v) intSort
           bool v = ECst (EVar v) boolSort
-          emitted l c = do
-            (_, es, _) <- addCandidate ops (Candidate c Pos (0 :: Int)) (newLemmaState [l])
+          emitted ls c = do
+            (_, es, _) <- addCandidate ops (Candidate c Pos (0 :: Int)) (newLemmaState ls)
             return (length es)
       ns <- sequence
-        [ emitted (sizeOf intSort) (size (int "a"))
-        , emitted (sizeOf intSort) (size (bool "b"))
-        , emitted (sizeOf (FObj "t")) (size (int "c"))
-        , emitted gOf (g (int "a") (int "b"))
-        , emitted gOf (g (int "a") (bool "b"))
+        [ emitted [sizeOf intSort] (size (int "a"))
+        , emitted [sizeOf intSort] (size (bool "b"))
+        , emitted [sizeOf (FObj "t")] (size (int "c"))
+        , emitted [gOf] (g (int "a") (int "b"))
+        , emitted [gOf] (g (int "a") (bool "b"))
+        , emitted [sizeOf boolSort, sizeOf intSort] (size (int "a"))
+        , emitted [sizeOf intSort, sizeOf boolSort] (size (int "a"))
         ]
-      ns @?= [1, 0, 1, 1, 0]
+      ns @?= [1, 0, 1, 1, 0, 1, 1]
   ]
   where
     mkL hs c = case lemmaFromExpr vs (foldr PImp c hs) of
       Right [l] -> l
       _         -> error "lemma"
     ops :: OCOps IO Int
-    ops = OCOps (\a b -> return (a <= b)) (\a b -> return (max a b)) (\c _ _ -> return c) (const (return True)) exprSortMaybe
+    ops = OCOps (\a b -> return (a <= b)) (\a b -> return (max a b)) (\c _ _ -> return c) (const (return True))
 
 newCandidatesTests :: TestTree
 newCandidatesTests = testGroup "newCandidates"
@@ -431,9 +432,9 @@ orderingTests = testGroup "ordering constraints"
       _         -> error "lemma"
     -- the constraints are the remaining rewrite steps
     fuel :: OCOps IO Int
-    fuel = OCOps (\a b -> return (a >= b)) (\a b -> return (max a b)) (\c _ _ -> return (c - 1)) (\c -> return (c >= 0)) exprSortMaybe
+    fuel = OCOps (\a b -> return (a >= b)) (\a b -> return (max a b)) (\c _ _ -> return (c - 1)) (\c -> return (c >= 0))
     sets :: OCOps IO [Int]
-    sets = OCOps (\a b -> return (all (`elem` b) a && a == b)) (\a b -> return (a ++ b)) (\c _ _ -> return c) (const (return True)) exprSortMaybe
+    sets = OCOps (\a b -> return (all (`elem` b) a && a == b)) (\a b -> return (a ++ b)) (\c _ _ -> return c) (const (return True))
 
 addLemmasTests :: TestTree
 addLemmasTests = testGroup "addLemmas"
@@ -455,4 +456,4 @@ addLemmasTests = testGroup "addLemmas"
     l1 = mk [p x] (EApp (EVar "q") x)
     l2 = mk [EApp (EVar "r") x] (EApp (EVar "q") x)
     ops :: OCOps IO Int
-    ops = OCOps (\a b -> return (a >= b)) (\a b -> return (max a b)) (\c _ _ -> return c) (const (return True)) exprSortMaybe
+    ops = OCOps (\a b -> return (a >= b)) (\a b -> return (max a b)) (\c _ _ -> return c) (const (return True))

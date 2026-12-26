@@ -57,7 +57,6 @@ import Language.REST.ExploredTerms as ExploredTerms
 import Language.REST.RuntimeTerm as RT
 import Language.REST.SMT (withZ3, SolverHandle)
 
-import           Control.Applicative ((<|>))
 import           Control.Monad
     ( (>=>)
     , filterM
@@ -455,8 +454,7 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
                         , icAssms  = S.filter (not . isTautoPred) eqsSMT
                         }
                   ocA <- gets evOCAlgebra
-                  sorts <- gets (seSort . evEnv)
-                  let ops = lemmaOCOps ocA sorts
+                  let ops = lemmaOCOps ocA
                   lsts <- forM (zip3 scopes candList candss) $ \(scope, cl, css) ->
                     case M.lookup scope (icLemmaSts ictx'') of
                       Nothing -> return Nothing
@@ -503,7 +501,7 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
           ctx' <- gets evKCtx
           ocA <- gets evOCAlgebra
           sorts <- gets (seSort . evEnv)
-          let ops = lemmaOCOps ocA sorts
+          let ops = lemmaOCOps ocA
               top0 = OC.top ocA
           results <- forM (M.toList (icCands ictx)) $ \(scope, scopeCands) -> do
             let stOld = M.lookupDefault (Lemmas.newLemmaState lemmas) scope (icLemmaSts ictx)
@@ -520,7 +518,7 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
                     Just old | not lemmasAdded, S.member (top, pol) (Lemmas.lsFed stOld) -> Lemmas.ocNotStronger ops old oc
                     _ -> return False
                   if alreadyFed then return (s, es, cs) else
-                    foldM (\acc (e, p, _) -> Lemmas.addOne ops (Lemmas.Candidate e p oc) acc)
+                    foldM (\acc (e, p, _) -> Lemmas.addOne ops sorts (Lemmas.Candidate e p oc) acc)
                           (s { Lemmas.lsFed = S.insert (top, pol) (Lemmas.lsFed s) }, es, cs)
                           (getCandidates (M.singleton top pol))
             (st, es, cs) <- foldM feedTop (st0, [], []) (M.toList scopeCands)
@@ -543,8 +541,8 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
 
     -- The ordering constraints operations over the REST algebra. Terms that
     -- REST cannot represent are not refined.
-    lemmaOCOps :: OCAlgebra OCType RuntimeTerm IO -> SEnv Sort -> Lemmas.OCOps (StateT EvalEnv IO) OCType
-    lemmaOCOps ocA sorts = Lemmas.OCOps
+    lemmaOCOps :: OCAlgebra OCType RuntimeTerm IO -> Lemmas.OCOps (StateT EvalEnv IO) OCType
+    lemmaOCOps ocA = Lemmas.OCOps
       { Lemmas.ocNotStronger = \a b -> liftIO (OC.notStrongerThan ocA a b)
       , Lemmas.ocUnion       = \a b -> return (OC.union ocA a b)
       , Lemmas.ocRefine      = \c a b ->
@@ -552,8 +550,6 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
             then liftIO (OC.refine ocA c (Rewrite.convert a) (Rewrite.convert b))
             else return c
       , Lemmas.ocIsSat       = liftIO . OC.isSat ocA
-        -- 'fromArrays' removes the casts of some candidates
-      , Lemmas.ocSort        = \e -> exprSortMaybe e <|> checkSortExpr dummySpan sorts e
       }
     testForInconsistentEnvironment :: EvalST Bool
     testForInconsistentEnvironment =
