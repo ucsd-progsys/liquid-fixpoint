@@ -207,9 +207,12 @@ module Language.Fixpoint.Solver.Lemmas
 
 import           Language.Fixpoint.Solver.Polarity (Polarity(..))
 import           Language.Fixpoint.Solver.Rewrite (matchPartial, subExprsPol)
+import           Language.Fixpoint.SortCheck (checkSortExpr, exprSortMaybe, unifyFast)
+import           Control.Applicative ((<|>))
 import qualified Data.HashSet as S
+import qualified Data.IntSet as IS
 import           Control.Monad (foldM, forM, zipWithM)
-import           Data.Maybe (fromMaybe)
+import           Data.Maybe (fromMaybe, isJust)
 import           Data.Hashable (Hashable)
 import qualified Data.HashMap.Strict as M
 import qualified Data.List as L
@@ -660,12 +663,14 @@ type Added oc = (LemmaState oc, [Emission oc], [Candidate oc])
 -- weaker ordering constraints can make new candidates admissible.
 --
 -- Adding the same candidate again produces nothing new.
+--
+-- There is no sort environment, so only casts give the sorts of expressions.
 addCandidate
   :: Monad m => OCOps m oc -> Candidate oc -> LemmaState oc -> m (Added oc)
-addCandidate ops cand st = addOne ops cand (st, [], [])
+addCandidate ops cand st = addOne ops emptySEnv cand (st, [], [])
 
-addOne :: Monad m => OCOps m oc -> Candidate oc -> Added oc -> m (Added oc)
-addOne ops cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
+addOne :: Monad m => OCOps m oc -> SEnv Sort -> Candidate oc -> Added oc -> m (Added oc)
+addOne ops env cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
   Nothing -> return acc0
   Just hk -> do
     (_, st1) <- recordInfo ops (cdExpr cand, cdPol cand) (cdOC cand) st0
@@ -679,10 +684,13 @@ addOne ops cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
           case mkInstLemma pl' of
             Just (k, il) -> do
               (r, st') <- registerInstantiated ops k il st
-              if r == Unchanged then return (st', es, cs) else do
+              if r == Unchanged then return (st', es, cs)
+              -- not registered, as another lemma may give the same instance well sorted
+              else if not (wellSorted env pl') then return acc
+              else do
                 let cur = M.lookupDefault il k (lsInstantiated st')
                 offered <- offerFromLemma ops cur
-                foldM (offer ops) (st', if r == Fresh then es ++ [Emission k il] else es, cs) offered
+                foldM (offer ops env) (st', if r == Fresh then es ++ [Emission k il] else es, cs) offered
             Nothing -> do
               (r, st') <- registerPending ops pl' st
               if r == Unchanged then return (st', es, cs) else do
@@ -690,6 +698,25 @@ addOne ops cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
                 foldM (\a (c, req) ->
                          if admits req (cdPol cand) then extend cur c a else return a)
                       (st', es, cs) (unmatchedComponents cur)
+
+-- | Whether the variables are bound to expressions of their sorts, taken from
+-- the casts or the environment. Expressions of unknown sort are accepted.
+-- Uninterpreted sorts can be type variables, so each matches one sort in all
+-- the variables. Sets, bags and maps are compared as arrays, as in the
+-- candidates.
+wellSorted :: SEnv Sort -> PendingLemma oc -> Bool
+wellSorted env pl =
+    isJust (unifyFast False (const (Alts [])) (tuple (sortSubst vars <$> ts)) (tuple ss))
+  where
+    Su su = plSubst pl
+    sortOf e = exprSortMaybe e <|> checkSortExpr dummySpan env e
+    (ts, ss) = unzip
+      [ (toArrays t, toArrays s)
+      | (x, t) <- lemVars (plLemma pl), Just e <- [M.lookup x su], Just s <- [sortOf e] ]
+    tuple    = L.foldr FFunc boolSort
+    toArrays = coerceSetBagToArray . coerceMapToArray
+    n        = 1 + maximum (0 : IS.toList (foldMap freeSortIndices (ts ++ ss)))
+    vars     = M.fromList (zip (S.toList (foldMap sortSymbols ts)) (FVar <$> [n ..]))
 
 -- | Merges the ordering constraints of a candidate into @lsCandInfo@. The flag
 -- tells whether the stored constraints changed (or were absent).
@@ -705,13 +732,13 @@ recordInfo ops key oc st = do
 -- | Adds a candidate offered by an instantiated lemma. It is always reported;
 -- its subexpressions are fed back into the engine only when its constraints
 -- are new or got weaker.
-offer :: Monad m => OCOps m oc -> Added oc -> Candidate oc -> m (Added oc)
-offer ops (st, es, cs) cand = do
+offer :: Monad m => OCOps m oc -> SEnv Sort -> Added oc -> Candidate oc -> m (Added oc)
+offer ops env (st, es, cs) cand = do
   ((oc, changed), st0) <- recordInfo ops (cdExpr cand, cdPol cand) (cdOC cand) st
   let st' = st0 { lsDerived = S.insert (cdExpr cand) (lsDerived st0) }
   let cand' = cand { cdOC = oc }
       acc   = (st', es, cs ++ [cand'])
-  if changed then foldM (flip (addOne ops)) acc (subCandidates cand') else return acc
+  if changed then foldM (flip (addOne ops env)) acc (subCandidates cand') else return acc
 
 -- | A candidate together with its subexpressions at the polarities they
 -- occur in, all with the constraints of the candidate.
