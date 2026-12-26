@@ -389,7 +389,7 @@ coerceSortEnv :: ElabFlags -> SEnv Sort -> SEnv Sort
 coerceSortEnv ef ss = coerceSort ef <$> ss
 
 coerceSort :: ElabFlags -> Sort -> Sort
-coerceSort ef = (if elabSetBag ef then coerceSetBagToArray else id) . coerceMapToArray
+coerceSort _ = coerceMapToArray
 
 coerceEnv :: ElabFlags -> SymEnv -> SymEnv
 coerceEnv slv env =

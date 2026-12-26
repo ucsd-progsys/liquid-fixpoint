@@ -13,7 +13,7 @@ module Language.Fixpoint.Types.Config (
 
   -- * SMT Solver options
   , SMTSolver (..)
-  , solverFlags, mkElabFlags
+  , solverFlags, encodesSetBag
   , ElabFlags (..)
 
   -- REST Options
@@ -138,17 +138,18 @@ instance Read RESTOrdering where
 data SMTSolver = Z3 | Z3mem | Cvc4 | Cvc5 | Mathsat
                  deriving (Eq, Generic)
 
-data ElabFlags = ElabFlags { elabSetBag :: Bool, elabExplicitKvars :: Bool }
-
-mkElabFlags :: SMTSolver -> Bool -> ElabFlags
-mkElabFlags slv expKvars = ElabFlags (setBag slv) expKvars
-  where
-    setBag Z3    = True
-    setBag Z3mem = True
-    setBag _     = False
+data ElabFlags = ElabFlags { elabExplicitKvars :: Bool }
 
 solverFlags :: Config -> ElabFlags
-solverFlags cfg = mkElabFlags (solver cfg) (explicitKvars cfg)
+solverFlags cfg = ElabFlags (explicitKvars cfg)
+
+-- | Z3 has no native sets or bags, so they are encoded as arrays when
+-- expressions are sent to the solver. Everything before that works with the
+-- set and bag theory symbols.
+encodesSetBag :: SMTSolver -> Bool
+encodesSetBag Z3    = True
+encodesSetBag Z3mem = True
+encodesSetBag _     = False
 
 instance Show SMTSolver where
   show Z3      = "z3"

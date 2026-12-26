@@ -92,6 +92,7 @@ module Language.Fixpoint.Types.Sorts (
   , coerceMapToArray
   , coerceSetBagToArray
   , coerceDataDecl
+  , mapDataDeclSorts
   ) where
 
 import qualified Data.Store as S
@@ -110,7 +111,7 @@ import           Data.List                 (foldl')
 #endif
 import           Control.DeepSeq
 import           Data.Maybe                (fromMaybe)
-import           Language.Fixpoint.Types.Config (ElabFlags, elabSetBag)
+import           Language.Fixpoint.Types.Config (ElabFlags)
 import           Language.Fixpoint.Types.Names
 import           Language.Fixpoint.Types.PrettyPrint
 import           Language.Fixpoint.Types.Spans
@@ -778,11 +779,10 @@ coerceSetBagToArray (FApp sf sa)
   | otherwise = FApp (coerceSetBagToArray sf) (coerceSetBagToArray sa)
 coerceSetBagToArray s = s
 
-coerceDataField :: ElabFlags -> DataField -> DataField
-coerceDataField ef (DField x t)  = DField x (((if elabSetBag ef then coerceSetBagToArray else id) . coerceMapToArray) t)
-
-coerceDataCtor :: ElabFlags -> DataCtor -> DataCtor
-coerceDataCtor ef (DCtor x flds) = DCtor x (coerceDataField ef <$> flds)
-
 coerceDataDecl :: ElabFlags -> DataDecl -> DataDecl
-coerceDataDecl ef (DDecl tc n ctors) = DDecl tc n (coerceDataCtor ef <$> ctors)
+coerceDataDecl _ = mapDataDeclSorts coerceMapToArray
+
+-- | Applies a function to the sorts of all the fields of a data declaration.
+mapDataDeclSorts :: (Sort -> Sort) -> DataDecl -> DataDecl
+mapDataDeclSorts f (DDecl tc n ctors) =
+  DDecl tc n [ DCtor x [ DField y (f t) | DField y t <- flds ] | DCtor x flds <- ctors ]

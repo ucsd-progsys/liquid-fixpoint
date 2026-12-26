@@ -378,7 +378,6 @@ makePack kvss = Packs (M.fromList kIs)
     kPacks    = zip [0..] . coalesce . fmap S.toList $ kvss
 
 coerceBindEnv :: ElabFlags -> BindEnv a -> BindEnv a
-coerceBindEnv ef be = be { beBinds = M.map (\(s, sr, a) ->
-                                                let srs = coerceMapToArray (sr_sort sr) in
-                                                (s, sr { sr_sort = if elabSetBag ef then coerceSetBagToArray srs else srs } , a))
+coerceBindEnv _ be = be { beBinds = M.map (\(s, sr, a) ->
+                                                (s, sr { sr_sort = coerceMapToArray (sr_sort sr) } , a))
                                             (beBinds be) }
