@@ -685,8 +685,9 @@ addOne ops env cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
             Just (k, il) -> do
               (r, st') <- registerInstantiated ops k il st
               if r == Unchanged then return (st', es, cs)
-              -- not registered, as another lemma may give the same instance well sorted
-              else if not (wellSorted env pl') then return acc
+              -- Not previously registered, discard the registration.
+              -- Another lemma instantiation may give a well sorted instantiation.
+              else if not (boundExprsWellSorted env pl') then return acc
               else do
                 let cur = M.lookupDefault il k (lsInstantiated st')
                 offered <- offerFromLemma ops cur
@@ -699,23 +700,41 @@ addOne ops env cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
                          if admits req (cdPol cand) then extend cur c a else return a)
                       (st', es, cs) (unmatchedComponents cur)
 
--- | Whether the variables are bound to expressions of their sorts, taken from
--- the casts or the environment. Expressions of unknown sort are accepted.
--- Uninterpreted sorts can be type variables, so each matches one sort in all
--- the variables. Sets, bags and maps are compared as arrays, as in the
--- candidates.
-wellSorted :: SEnv Sort -> PendingLemma oc -> Bool
-wellSorted env pl =
+-- | Checks if the instantiated variables of a lemma are well sorted.
+--
+-- The expected sort of a variable needs to match the actual sort of the
+-- expression it is bound to.
+--
+-- If the bound expression cannot be sorted, the variable is ignored. This
+-- should not happen in practice, as the expressions come from candidates that
+-- have been sort-checked.
+--
+-- A simpler check would be to sort-check the expressions in the instantiated
+-- lemma, but that would require checking larger expressions, and it would
+-- disregard the sorts already computed in casts.
+boundExprsWellSorted :: SEnv Sort -> PendingLemma oc -> Bool
+boundExprsWellSorted env pl =
     isJust (unifyFast False (const (Alts [])) (tuple (sortSubst vars <$> ts)) (tuple ss))
   where
     Su su = plSubst pl
-    sortOf e = exprSortMaybe e <|> checkSortExpr dummySpan env e
+    tuple    = L.foldr FFunc boolSort
+
+    -- The sorts of the lemma variables and the sorts of the expressions they
+    -- are bound to. If the expressions cannot be sorted, they are ignored.
     (ts, ss) = unzip
       [ (t, s)
       | (x, t) <- lemVars (plLemma pl), Just e <- [M.lookup x su], Just s <- [sortOf e] ]
-    tuple    = L.foldr FFunc boolSort
+    -- The sorts of the expressions are taken from casts or computed from the
+    -- environment.
+    sortOf e = exprSortMaybe e <|> checkSortExpr dummySpan env e
+
+    -- First fresh variable after the ones in the lemma
+    n :: Int
     n        = 1 + maximum (0 : IS.toList (foldMap freeSortIndices (ts ++ ss)))
-    vars     = M.fromList (zip (S.toList (foldMap sortSymbols ts)) (FVar <$> [n ..]))
+
+    -- The sort variables of the lemma, mapped to fresh sort variables for unification.
+    vars :: M.HashMap Symbol Sort
+    vars = M.fromList (zip (S.toList (foldMap sortSymbols ts)) (FVar <$> [n ..]))
 
 -- | Merges the ordering constraints of a candidate into @lsCandInfo@. The flag
 -- tells whether the stored constraints changed (or were absent).
