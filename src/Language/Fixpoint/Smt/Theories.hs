@@ -40,8 +40,6 @@ module Language.Fixpoint.Smt.Theories
 
      -- * Z3 theory array encodings
 
-     , arrConstM, arrStoreM, arrSelectM
-
      , arrConstS, arrStoreS, arrSelectS
      , arrMapNotS, arrMapOrS, arrMapAndS, arrMapImpS
 
@@ -170,11 +168,6 @@ bagMin   = "Bag_inter_min"
 -- taking either the greatest (bagMax) or the least (bagMin) of them.
 --   bagMax, bagMin : Map v Int -> Map v Int -> Map v Int
 
---- Array operations for polymorphic maps
-arrConstM, arrStoreM, arrSelectM :: Symbol
-arrConstM  = "arr_const_m"
-arrStoreM  = "arr_store_m"
-arrSelectM = "arr_select_m"
 
 --- Array operations for sets (Z3)
 arrConstS, arrStoreS, arrSelectS, arrMapNotS, arrMapOrS, arrMapAndS, arrMapImpS :: Symbol
@@ -348,7 +341,7 @@ type VarAs = Symbol -> Sort -> SymM Builder
 smt2App :: VarAs -> Expr -> [Builder] -> SymM (Maybe Builder)
 --------------------------------------------------------------------------------
 smt2App _ ex@(dropECst -> EVar f) [d]
-  | f == arrConstS || f == arrConstB || f == arrConstM =
+  | f == arrConstS || f == arrConstB || f == mapDef =
       do env <- get
          pure $ Just $ key (key "as const" (getTarget env ex)) d
   | f == setEmpty  =
@@ -443,13 +436,10 @@ interpSymbols cfg =
 
     -- maps
 
-  , interpSym mapDef   mapDef  mapDefSort
-  , interpSym mapSel   mapSel  mapSelSort
-  , interpSym mapSto   mapSto  mapStoSort
+  , interpSym mapDef   "const"  mapDefSort
+  , interpSym mapSel   "select" mapSelSort
+  , interpSym mapSto   "store"  mapStoSort
 
-  , interpSym arrConstM  "const"  (FAbs 0 $ FFunc (FVar 1) mapArrSort)
-  , interpSym arrSelectM "select" (FAbs 0 $ FFunc mapArrSort $ FFunc (FVar 0) (FVar 1))
-  , interpSym arrStoreM  "store"  (FAbs 0 $ FFunc mapArrSort $ FFunc (FVar 0) $ FFunc (FVar 1) mapArrSort)
 
   -- CVC5 sets
 
@@ -581,7 +571,6 @@ interpSymbols cfg =
   ] else []
   where
 
-    mapArrSort = arraySort (FVar 0) (FVar 1)
     setArrSort = arraySort (FVar 0) boolSort
     bagArrSort = arraySort (FVar 0) intSort
     bv8        = sizedBitVecSort "Size8"

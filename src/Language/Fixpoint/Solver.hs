@@ -265,7 +265,7 @@ simplifyFInfo !cfg !fi0 = do
       elabParam = ElabParam
                      ef
                      (atLoc dummySpan "solver")
-                     (coerceEnv ef (symbolEnv cfg si4))
+                     (symbolEnv cfg si4)
       si5  = elaborate elabParam si4
   -- writeLoud $ "fq file after elaborate: \n" ++ render (toFixpoint cfg si5)
   loudDump 3 cfg si5

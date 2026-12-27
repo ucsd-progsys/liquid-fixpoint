@@ -144,11 +144,8 @@ instance (Loc a) => Elaborate (SInfo a) where
   elaborate ep si = si
     { F.cm      = elaborate ep <$> F.cm      si
     , F.bs      = elaborate ep  $  F.bs      si
-    , F.gLits   = coerceSort (epFlags ep) <$> F.gLits   si
-    , F.dLits   = coerceSort (epFlags ep) <$> F.dLits   si
     , F.asserts = elaborate ep <$> F.asserts si
     , F.defns   = elaborate ep  $ F.defns    si
-    , F.ddecls  = coerceDataDecl (epFlags ep) <$> F.ddecls si
     }
 
 
@@ -166,7 +163,7 @@ instance (Elaborate a) => (Elaborate (Maybe a)) where
   elaborate ep t = elaborate ep <$> t
 
 instance Elaborate Sort where
-  elaborate ep =  coerceSort (epFlags ep) . go
+  elaborate _ = go
    where
       go s | isString s = strSort
       go (FAbs i s)    = FAbs i  (go s)
@@ -199,22 +196,21 @@ instance Elaborate DefinedFuns where
 
 elabDefinedEqn :: ElabParam -> Equation -> Equation
 elabDefinedEqn ep eq = eq { eqBody = elaborateExpr ep' (eqBody eq) (Just t')
-                          , eqArgs = [(x, tx t) | (x, t) <- eqArgs eq ]
+                          , eqArgs = eqArgs eq
                           , eqSort = t'
                           }
   where
     ep' = ep { epEnv = insertsSymEnv (epEnv ep) (eqArgs eq) }
-    tx  = coerceSort (epFlags ep)
-    t'  = tx (eqSort eq)
+    t'  = eqSort eq
 
 instance Elaborate Expr where
   elaborate p e = elaborateExpr p e Nothing
 
 elaborateExpr :: HasCallStack => ElabParam -> Expr -> Maybe Sort -> Expr
-elaborateExpr (ElabParam ef msg env) e t =
-  elabNumeric env' . elabApply env' . elabExpr (ElabParam ef msg env') t .  elabSorts ef . elabFMap $ e
+elaborateExpr ep e t =
+  elabNumeric env . elabApply env . elabExpr ep t $ e
     where
-      env' = coerceEnv ef env
+      env = epEnv ep
 
 skipElabExpr :: ElabParam -> Expr -> Expr
 skipElabExpr ep e = case elabExprE ep Nothing e of
@@ -242,7 +238,7 @@ elabNumeric env = Vis.mapExprOnExpr go
       = e
 
 instance Elaborate SortedReft where
-  elaborate ep (RR s (Reft (v, e))) = RR (coerceSort (epFlags ep) s) (Reft (v, e'))
+  elaborate ep (RR s (Reft (v, e))) = RR s (Reft (v, e'))
     where
       e'   = elaborateExpr ep' e (Just boolSort) -- check that a SortedReft is in fact a bool
       ep' = ep { epEnv = insertSymEnv v s (epEnv ep) }
@@ -256,44 +252,6 @@ instance (Loc a) => Elaborate (SimpC a) where
   elaborate ep c = c {_crhs = elaborate ep' (_crhs c) }
     where
       ep' = ep { epMsg = atLoc c (val $ epMsg ep) }
-
------------------------------------------------------------------------------------
--- | Replace all finset/finmap/finbag theory operations with array-based encodings.
------------------------------------------------------------------------------------
-
--- TODO abstract into a visitor for EApp?
-
--- TODO there's no actual elaboration happening here, just symbol renaming
-elabFMap :: Expr -> Expr
-elabFMap (EApp h@(EVar f) e)
-  | f == Thy.mapDef        = EApp (EVar Thy.arrConstM) (elabFMap e)
-  | otherwise              = EApp (elabFMap h) (elabFMap e)
-elabFMap (EApp (EApp h@(EVar f) e1) e2)
-  | f == Thy.mapSel        = EApp (EApp (EVar Thy.arrSelectM) (elabFMap e1)) (elabFMap e2)
-  | otherwise              = EApp (EApp (elabFMap h) (elabFMap e1)) (elabFMap e2)
-elabFMap (EApp (EApp (EApp h@(EVar f) e1) e2) e3)
-  | f == Thy.mapSto        = EApp (EApp (EApp (EVar Thy.arrStoreM) (elabFMap e1)) (elabFMap e2)) (elabFMap e3)
-  | otherwise              = EApp (EApp (EApp (elabFMap h) (elabFMap e1)) (elabFMap e2)) (elabFMap e3)
-elabFMap (EApp e1 e2)      = EApp (elabFMap e1) (elabFMap e2)
-elabFMap (ENeg e)          = ENeg (elabFMap e)
-elabFMap (EBin b e1 e2)    = EBin b (elabFMap e1) (elabFMap e2)
-elabFMap (ELet x e1 e2)    = ELet x (elabFMap e1) (elabFMap e2)
-elabFMap (EIte e1 e2 e3)   = EIte (elabFMap e1) (elabFMap e2) (elabFMap e3)
-elabFMap (ECst e t)        = ECst (elabFMap e) t
-elabFMap (ELam b e)        = ELam b (elabFMap e)
-elabFMap (ETApp e t)       = ETApp (elabFMap e) t
-elabFMap (ETAbs e t)       = ETAbs (elabFMap e) t
-elabFMap (PAnd es)         = PAnd (elabFMap <$> es)
-elabFMap (POr es)          = POr (elabFMap <$> es)
-elabFMap (PNot e)          = PNot (elabFMap e)
-elabFMap (PImp e1 e2)      = PImp (elabFMap e1) (elabFMap e2)
-elabFMap (PIff e1 e2)      = PIff (elabFMap e1) (elabFMap e2)
-elabFMap (PAtom r e1 e2)   = PAtom r (elabFMap e1) (elabFMap e2)
-elabFMap (PAll   bs e)     = PAll bs (elabFMap e)
-elabFMap (PExist bs e)     = PExist bs (elabFMap e)
-elabFMap (ECoerc a t e)    = ECoerc a t (elabFMap e)
-elabFMap (PKVar k tsu su)      = PKVar k tsu (mapKVarSubst elabFMap su)
-elabFMap e                 = e
 
 -- | Encodes sets and bags as arrays, which is how Z3 represents them.
 --
@@ -367,28 +325,6 @@ encodeSetBagApp f t el args = case args of
     constOf g target v = EApp (ECst (EVar g) (FFunc boolSort target)) v
     constS = constOf Thy.arrConstS (arraySort el boolSort)
     constB = constOf Thy.arrConstB (arraySort el intSort) (ECon (I 0))
-
-elabSorts :: Cfg.ElabFlags -> Expr -> Expr
-elabSorts ef (EApp e1 e2)      = EApp (elabSorts ef e1) (elabSorts ef e2)
-elabSorts ef (ENeg e)          = ENeg (elabSorts ef e)
-elabSorts ef (EBin b e1 e2)    = EBin b (elabSorts ef e1) (elabSorts ef e2)
-elabSorts ef (ELet x e1 e2)    = ELet x (elabSorts ef e1) (elabSorts ef e2)
-elabSorts ef (EIte e1 e2 e3)   = EIte (elabSorts ef e1) (elabSorts ef e2) (elabSorts ef e3)
-elabSorts ef (ECst e s)        = ECst (elabSorts ef e) (coerceSort ef s)
-elabSorts ef (ELam b e)        = ELam b (elabSorts ef e)
-elabSorts ef (ETApp e s)       = ETApp (elabSorts ef e) (coerceSort ef s)
-elabSorts ef (ETAbs e t)       = ETAbs (elabSorts ef e) t
-elabSorts ef (PAnd es)         = PAnd (elabSorts ef <$> es)
-elabSorts ef (POr es)          = POr (elabSorts ef <$> es)
-elabSorts ef (PNot e)          = PNot (elabSorts ef e)
-elabSorts ef (PImp e1 e2)      = PImp (elabSorts ef e1) (elabSorts ef e2)
-elabSorts ef (PIff e1 e2)      = PIff (elabSorts ef e1) (elabSorts ef e2)
-elabSorts ef (PAtom r e1 e2)   = PAtom r (elabSorts ef e1) (elabSorts ef e2)
-elabSorts ef (PAll   bs e)     = PAll bs (elabSorts ef e)
-elabSorts ef (PExist bs e)     = PExist bs (elabSorts ef e)
-elabSorts ef (ECoerc s1 s2 e)  = ECoerc (coerceSort ef s1) (coerceSort ef s2) (elabSorts ef e)
-elabSorts ef (PKVar k tsu su)      = PKVar k tsu (mapKVarSubst (elabSorts ef) su)
-elabSorts _ e                 = e
 
 --------------------------------------------------------------------------------
 -- | 'elabExpr' adds "casts" to decorate polymorphic instantiation sites.
@@ -615,17 +551,12 @@ class Checkable a where
 
 instance Checkable Expr where
   check γ e =
-    do ef <- asks chElabF
-       _ <- checkExpr (`lookupSEnvWithDistance` coerceSortEnv ef γ) e
+    do _ <- checkExpr (`lookupSEnvWithDistance` γ) e
        pure ()
 
   checkSort γ s e =
-    do ef <- asks chElabF
-       _ <- checkExpr (`lookupSEnvWithDistance` coerceSortEnv ef γ)
-                      (ECst e s')
+    do _ <- checkExpr (`lookupSEnvWithDistance` γ) (ECst e s)
        pure ()
-   where
-      s' = coerceMapToArray s
 
 instance Checkable SortedReft where
   check γ (RR s (Reft (v, ra))) = check γ' ra

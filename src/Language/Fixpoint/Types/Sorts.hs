@@ -89,9 +89,7 @@ module Language.Fixpoint.Types.Sorts (
   , tceMap
 
   -- * Sort coercion for SMT theory encoding
-  , coerceMapToArray
   , coerceSetBagToArray
-  , coerceDataDecl
   , mapDataDeclSorts
   ) where
 
@@ -111,7 +109,6 @@ import           Data.List                 (foldl')
 #endif
 import           Control.DeepSeq
 import           Data.Maybe                (fromMaybe)
-import           Language.Fixpoint.Types.Config (ElabFlags)
 import           Language.Fixpoint.Types.Names
 import           Language.Fixpoint.Types.PrettyPrint
 import           Language.Fixpoint.Types.Spans
@@ -761,15 +758,6 @@ tceMember k (TCE m) = M.member k m
 -- | Sort coercion for SMT theory encoding
 -------------------------------------------------------------------------------
 
-coerceMapToArray :: Sort -> Sort
-coerceMapToArray (FFunc sf sa) = FFunc (coerceMapToArray sf) (coerceMapToArray sa)
-coerceMapToArray (FAbs i sa)   = FAbs i (coerceMapToArray sa)
-coerceMapToArray (FApp (FApp sf sa) sb)
-  | isMap sf = arraySort (coerceMapToArray sa) (coerceMapToArray sb)
-  | otherwise = FApp (FApp (coerceMapToArray sf) (coerceMapToArray sa)) (coerceMapToArray sb)
-coerceMapToArray (FApp sf sa) = FApp (coerceMapToArray sf) (coerceMapToArray sa)
-coerceMapToArray s = s
-
 coerceSetBagToArray :: Sort -> Sort
 coerceSetBagToArray (FFunc sf sa) = FFunc (coerceSetBagToArray sf) (coerceSetBagToArray sa)
 coerceSetBagToArray (FAbs i sa)   = FAbs i (coerceSetBagToArray sa)
@@ -778,9 +766,6 @@ coerceSetBagToArray (FApp sf sa)
   | isBag sf = arraySort (coerceSetBagToArray sa) intSort
   | otherwise = FApp (coerceSetBagToArray sf) (coerceSetBagToArray sa)
 coerceSetBagToArray s = s
-
-coerceDataDecl :: ElabFlags -> DataDecl -> DataDecl
-coerceDataDecl _ = mapDataDeclSorts coerceMapToArray
 
 -- | Applies a function to the sorts of all the fields of a data declaration.
 mapDataDeclSorts :: (Sort -> Sort) -> DataDecl -> DataDecl
