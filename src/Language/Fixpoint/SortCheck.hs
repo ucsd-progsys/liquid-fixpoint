@@ -345,7 +345,7 @@ encodeSetBagApp f t el args = case args of
     | f == Thy.setEmp   -> Just $ PAtom Eq (constS PFalse) e
     | f == Thy.setSng   -> Just $ thy Thy.arrStoreS [constS PFalse, e, PTrue]
     | f == Thy.setCom   -> Just $ thy Thy.arrMapNotS [e]
-    | f == Thy.bagEmpty -> Just $ constB
+    | f == Thy.bagEmpty -> Just constB
   [e1, e2]
     | f == Thy.setMem   -> Just $ thy Thy.arrSelectS [e2, e1]
     | f == Thy.setCup   -> Just $ thy Thy.arrMapOrS [e1, e2]

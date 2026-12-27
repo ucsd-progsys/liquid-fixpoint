@@ -138,7 +138,7 @@ instance Read RESTOrdering where
 data SMTSolver = Z3 | Z3mem | Cvc4 | Cvc5 | Mathsat
                  deriving (Eq, Generic)
 
-data ElabFlags = ElabFlags { elabExplicitKvars :: Bool }
+newtype ElabFlags = ElabFlags { elabExplicitKvars :: Bool }
 
 solverFlags :: Config -> ElabFlags
 solverFlags cfg = ElabFlags (explicitKvars cfg)
