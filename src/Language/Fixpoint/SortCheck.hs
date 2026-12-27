@@ -320,7 +320,7 @@ encodeSetBagApp f t el args = case args of
     | f == Thy.bagMin   -> Just $ thy Thy.arrMapIteB [thy Thy.arrMapLeB [e1, e2], e1, e2]
   _ -> Nothing
   where
-    thy g es = foldl EApp (ECst (EVar g) t) es
+    thy g es = L.foldl' EApp (ECst (EVar g) t) es
     -- the sort of the symbol that builds a constant array is needed by the solver
     constOf g target v = EApp (ECst (EVar g) (FFunc boolSort target)) v
     constS = constOf Thy.arrConstS (arraySort el boolSort)
