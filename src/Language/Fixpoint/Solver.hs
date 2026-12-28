@@ -41,7 +41,7 @@ import           Language.Fixpoint.Solver.EnvironmentReduction
 import           Language.Fixpoint.Solver.Sanitize  (symbolEnv, sanitize)
 import           Language.Fixpoint.Solver.UniqifyBinds (renameAll)
 import           Language.Fixpoint.Defunctionalize (defunctionalize)
-import           Language.Fixpoint.SortCheck            (ElabParam (..), Elaborate (..), unElab, unElabFSetBagZ3, theoryEnv)
+import           Language.Fixpoint.SortCheck            (ElabParam (..), Elaborate (..), unElab, theoryEnv)
 import           Language.Fixpoint.Solver.Extensionality (expand)
 import           Language.Fixpoint.Solver.Prettify (savePrettifiedQuery)
 import           Language.Fixpoint.Solver.UniqifyKVars (wfcUniqify)
@@ -265,7 +265,7 @@ simplifyFInfo !cfg !fi0 = do
       elabParam = ElabParam
                      ef
                      (atLoc dummySpan "solver")
-                     (coerceEnv ef (symbolEnv cfg si4))
+                     (symbolEnv cfg si4)
       si5  = elaborate elabParam si4
   -- writeLoud $ "fq file after elaborate: \n" ++ render (toFixpoint cfg si5)
   loudDump 3 cfg si5
@@ -342,7 +342,5 @@ simplifyResult cfg scope res =
       , resNonCutsSolution = HashMap.map (fmap simplifyKVar') (resNonCutsSolution res)
       }
   where
-    simplifyKVar' e = unElabSets $ unElab' $ Sol.simplifyKVar scope e
-    sets          = elabSetBag . solverFlags $ cfg
-    unElabSets    = if sets then unElabFSetBagZ3 else id
+    simplifyKVar' e = unElab' $ Sol.simplifyKVar scope e
     unElab'       = if sortedSolution cfg then id else unElab

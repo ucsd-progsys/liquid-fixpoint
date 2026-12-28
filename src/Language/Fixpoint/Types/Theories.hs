@@ -43,9 +43,6 @@ module Language.Fixpoint.Types.Theories (
     , symbolAtSortIndex
 
     -- * Coercing sorts in environments
-    , coerceSort
-    , coerceEnv
-    , coerceSortEnv
     , TheorySymbols(..)
     ) where
 
@@ -348,6 +345,8 @@ fappSmtSort poly m env = go
       | ffldConName == symbol c  = SFFld n
     go (FTC c) [a, b]
       | arrayConName == symbol c = SArray (sortSmtSort' poly env m a) (sortSmtSort' poly env m b)
+    go (FTC c) [a, b]
+      | mapConName == symbol c   = SArray (sortSmtSort' poly env m a) (sortSmtSort' poly env m b)
     go (FTC bv) [FTC s]
       | bitVecName == symbol bv
       , Just n <- sizeBv s      = SBitVec n
@@ -380,25 +379,3 @@ instance PPrint SmtSort where
 
 ppParens :: (PPrint d) => Tidy -> Doc -> [d] -> Doc
 ppParens k d ds = parens $ Misc.intersperse (text "") (d : (pprintTidy k <$> ds))
-
---------------------------------------------------------------------------------
--- | Coercing sorts inside environments for SMT theory encoding
---------------------------------------------------------------------------------
-
-coerceSortEnv :: ElabFlags -> SEnv Sort -> SEnv Sort
-coerceSortEnv ef ss = coerceSort ef <$> ss
-
-coerceSort :: ElabFlags -> Sort -> Sort
-coerceSort ef = (if elabSetBag ef then coerceSetBagToArray else id) . coerceMapToArray
-
-coerceEnv :: ElabFlags -> SymEnv -> SymEnv
-coerceEnv slv env =
-  SymEnv { seSort     = coerceSortEnv slv (seSort env)
-         , seTheory   = seTheory env
-         , seData     = seData   env
-         , seLits     = seLits   env
-         , seAppls    = seAppls  env
-         , seApplsCur = seApplsCur env
-         , seIx       = seIx     env
-         , seString   = seString env
-         }

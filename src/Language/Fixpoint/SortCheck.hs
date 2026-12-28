@@ -57,7 +57,7 @@ module Language.Fixpoint.SortCheck  (
   , elabNumeric
   , unApply
   , unElab
-  , unElabFSetBagZ3
+  , encodeSetBag
   , unElabSortedReft
   , unApplySortedReft
   , unApplyAt
@@ -144,11 +144,8 @@ instance (Loc a) => Elaborate (SInfo a) where
   elaborate ep si = si
     { F.cm      = elaborate ep <$> F.cm      si
     , F.bs      = elaborate ep  $  F.bs      si
-    , F.gLits   = coerceSort (epFlags ep) <$> F.gLits   si
-    , F.dLits   = coerceSort (epFlags ep) <$> F.dLits   si
     , F.asserts = elaborate ep <$> F.asserts si
     , F.defns   = elaborate ep  $ F.defns    si
-    , F.ddecls  = coerceDataDecl (epFlags ep) <$> F.ddecls si
     }
 
 
@@ -166,7 +163,7 @@ instance (Elaborate a) => (Elaborate (Maybe a)) where
   elaborate ep t = elaborate ep <$> t
 
 instance Elaborate Sort where
-  elaborate ep =  coerceSort (epFlags ep) . go
+  elaborate _ = go
    where
       go s | isString s = strSort
       go (FAbs i s)    = FAbs i  (go s)
@@ -199,22 +196,21 @@ instance Elaborate DefinedFuns where
 
 elabDefinedEqn :: ElabParam -> Equation -> Equation
 elabDefinedEqn ep eq = eq { eqBody = elaborateExpr ep' (eqBody eq) (Just t')
-                          , eqArgs = [(x, tx t) | (x, t) <- eqArgs eq ]
+                          , eqArgs = eqArgs eq
                           , eqSort = t'
                           }
   where
     ep' = ep { epEnv = insertsSymEnv (epEnv ep) (eqArgs eq) }
-    tx  = coerceSort (epFlags ep)
-    t'  = tx (eqSort eq)
+    t'  = eqSort eq
 
 instance Elaborate Expr where
   elaborate p e = elaborateExpr p e Nothing
 
 elaborateExpr :: HasCallStack => ElabParam -> Expr -> Maybe Sort -> Expr
-elaborateExpr (ElabParam ef msg env) e t =
-  elabNumeric env' . elabApply env' . elabExpr (ElabParam ef msg env') t .  elabSorts ef . elabFMap . (if Cfg.elabSetBag ef then elabFSetBagZ3 else id) $ e
+elaborateExpr ep e t =
+  elabNumeric env . elabApply env . elabExpr ep t $ e
     where
-      env' = coerceEnv ef env
+      env = epEnv ep
 
 skipElabExpr :: ElabParam -> Expr -> Expr
 skipElabExpr ep e = case elabExprE ep Nothing e of
@@ -242,7 +238,7 @@ elabNumeric env = Vis.mapExprOnExpr go
       = e
 
 instance Elaborate SortedReft where
-  elaborate ep (RR s (Reft (v, e))) = RR (coerceSort (epFlags ep) s) (Reft (v, e'))
+  elaborate ep (RR s (Reft (v, e))) = RR s (Reft (v, e'))
     where
       e'   = elaborateExpr ep' e (Just boolSort) -- check that a SortedReft is in fact a bool
       ep' = ep { epEnv = insertSymEnv v s (epEnv ep) }
@@ -257,78 +253,26 @@ instance (Loc a) => Elaborate (SimpC a) where
     where
       ep' = ep { epMsg = atLoc c (val $ epMsg ep) }
 
------------------------------------------------------------------------------------
--- | Replace all finset/finmap/finbag theory operations with array-based encodings.
------------------------------------------------------------------------------------
-
--- TODO abstract into a visitor for EApp?
-
--- TODO there's no actual elaboration happening here, just symbol renaming
-elabFMap :: Expr -> Expr
-elabFMap (EApp h@(EVar f) e)
-  | f == Thy.mapDef        = EApp (EVar Thy.arrConstM) (elabFMap e)
-  | otherwise              = EApp (elabFMap h) (elabFMap e)
-elabFMap (EApp (EApp h@(EVar f) e1) e2)
-  | f == Thy.mapSel        = EApp (EApp (EVar Thy.arrSelectM) (elabFMap e1)) (elabFMap e2)
-  | otherwise              = EApp (EApp (elabFMap h) (elabFMap e1)) (elabFMap e2)
-elabFMap (EApp (EApp (EApp h@(EVar f) e1) e2) e3)
-  | f == Thy.mapSto        = EApp (EApp (EApp (EVar Thy.arrStoreM) (elabFMap e1)) (elabFMap e2)) (elabFMap e3)
-  | otherwise              = EApp (EApp (EApp (elabFMap h) (elabFMap e1)) (elabFMap e2)) (elabFMap e3)
-elabFMap (EApp e1 e2)      = EApp (elabFMap e1) (elabFMap e2)
-elabFMap (ENeg e)          = ENeg (elabFMap e)
-elabFMap (EBin b e1 e2)    = EBin b (elabFMap e1) (elabFMap e2)
-elabFMap (ELet x e1 e2)    = ELet x (elabFMap e1) (elabFMap e2)
-elabFMap (EIte e1 e2 e3)   = EIte (elabFMap e1) (elabFMap e2) (elabFMap e3)
-elabFMap (ECst e t)        = ECst (elabFMap e) t
-elabFMap (ELam b e)        = ELam b (elabFMap e)
-elabFMap (ETApp e t)       = ETApp (elabFMap e) t
-elabFMap (ETAbs e t)       = ETAbs (elabFMap e) t
-elabFMap (PAnd es)         = PAnd (elabFMap <$> es)
-elabFMap (POr es)          = POr (elabFMap <$> es)
-elabFMap (PNot e)          = PNot (elabFMap e)
-elabFMap (PImp e1 e2)      = PImp (elabFMap e1) (elabFMap e2)
-elabFMap (PIff e1 e2)      = PIff (elabFMap e1) (elabFMap e2)
-elabFMap (PAtom r e1 e2)   = PAtom r (elabFMap e1) (elabFMap e2)
-elabFMap (PAll   bs e)     = PAll bs (elabFMap e)
-elabFMap (PExist bs e)     = PExist bs (elabFMap e)
-elabFMap (ECoerc a t e)    = ECoerc a t (elabFMap e)
-elabFMap (PKVar k tsu su)      = PKVar k tsu (mapKVarSubst elabFMap su)
-elabFMap e                 = e
-
-
-elabFSetBagZ3 :: Expr -> Expr
-elabFSetBagZ3 = go
+-- | Encodes sets and bags as arrays, which is how Z3 represents them.
+--
+-- This runs on elaborated expressions just before they are sent to the
+-- solver, so that everything else sees the set and bag theory symbols. It
+-- relies on the casts of the elaboration for the sorts of the symbols.
+encodeSetBag :: Expr -> Expr
+encodeSetBag = go
   where
-    go (EApp h@(EVar f) e)
-      | f == Thy.setEmpty = EApp (EVar Thy.arrConstS) PFalse
-      | f == Thy.setEmp   = PAtom Eq (EApp (EVar Thy.arrConstS) PFalse) (go e)
-      | f == Thy.setSng   = EApp (EApp (EApp (EVar Thy.arrStoreS) (EApp (EVar Thy.arrConstS) PFalse)) (go e)) PTrue
-      | f == Thy.setCom   = EApp (EVar Thy.arrMapNotS) (go e)
-      | f == Thy.bagEmpty = EApp (EVar Thy.arrConstB) (ECon (I 0))
-      | otherwise         = EApp (go h) (go e)
-    go (EApp (EApp h@(EVar f) e1) e2)
-      | f == Thy.setMem   = EApp (EApp (EVar Thy.arrSelectS) (go e2)) (go e1)
-      | f == Thy.setCup   = EApp (EApp (EVar Thy.arrMapOrS) (go e1)) (go e2)
-      | f == Thy.setCap   = EApp (EApp (EVar Thy.arrMapAndS) (go e1)) (go e2)
-      | f == Thy.setAdd   = EApp (EApp (EApp (EVar Thy.arrStoreS) (go e2)) (go e1)) PTrue
-      -- A \ B == A /\ ~B == ~(A => B)
-      | f == Thy.setDif   = EApp (EApp (EVar Thy.arrMapAndS) (go e1)) (EApp (EVar Thy.arrMapNotS) (go e2))
-      | f == Thy.setSub   = PAtom Eq (EApp (EVar Thy.arrConstS) PTrue) (EApp (EApp (EVar Thy.arrMapImpS) (go e1)) (go e2))
-      | f == Thy.bagCount = EApp (EApp (EVar Thy.arrSelectB) (go e2)) (go e1)
-      | f == Thy.bagSng   = EApp (EApp (EApp (EVar Thy.arrStoreB) (EApp (EVar Thy.arrConstB) (ECon (I 0)))) (go e1)) (go e2)
-      | f == Thy.bagCup   = EApp (EApp (EVar Thy.arrMapPlusB) (go e1)) (go e2)
-      | f == Thy.bagSub   = PAtom Eq (EApp (EVar Thy.arrConstS) PTrue) (EApp (EApp (EVar Thy.arrMapLeB) (go e1)) (go e2))
-      | f == Thy.bagMax   = EApp (EApp (EApp (EVar Thy.arrMapIteB) (EApp (EApp (EVar Thy.arrMapGtB) (go e1)) (go e2))) (go e1)) (go e2)
-      | f == Thy.bagMin   = EApp (EApp (EApp (EVar Thy.arrMapIteB) (EApp (EApp (EVar Thy.arrMapLeB) (go e1)) (go e2))) (go e1)) (go e2)
-      | otherwise         = EApp (EApp (go h) (go e1)) (go e2)
-    go (EApp e1 e2)       = EApp   (go e1) (go e2)
+    go e@(EApp e1 e2)
+      | (ECst (EVar f) t, args) <- splitEAppThroughECst e
+      , Just e' <- encodeSetBagApp f (coerceSetBagToArray t) (elemSort t) (go <$> args)
+      = e'
+      | otherwise = EApp (go e1) (go e2)
     go (ENeg e)           = ENeg   (go e)
     go (EBin b e1 e2)     = EBin b (go e1) (go e2)
     go (ELet x e1 e2)     = ELet x (go e1) (go e2)
     go (EIte e1 e2 e3)    = EIte   (go e1) (go e2) (go e3)
-    go (ECst e t)         = ECst   (go e) t
-    go (ELam b e)         = ELam b (go e)
-    go (ETApp e t)        = ETApp  (go e) t
+    go (ECst e t)         = ECst   (go e) (coerceSetBagToArray t)
+    go (ELam (x, s) e)    = ELam (x, coerceSetBagToArray s) (go e)
+    go (ETApp e t)        = ETApp  (go e) (coerceSetBagToArray t)
     go (ETAbs e t)        = ETAbs  (go e) t
     go (PAnd es)          = PAnd   (go <$> es)
     go (POr es)           = POr    (go <$> es)
@@ -336,113 +280,51 @@ elabFSetBagZ3 = go
     go (PImp e1 e2)       = PImp   (go e1) (go e2)
     go (PIff e1 e2)       = PIff   (go e1) (go e2)
     go (PAtom r e1 e2)    = PAtom r (go e1) (go e2)
-    go (PAll   bs e)      = PAll bs (go e)
-    go (PExist bs e)      = PExist bs (go e)
-    go (ECoerc a t e)     = ECoerc a t (go e)
-    go (PKVar k tsu su)       = PKVar k tsu (mapKVarSubst go su)
+    go (PAll   bs e)      = PAll   (second coerceSetBagToArray <$> bs) (go e)
+    go (PExist bs e)      = PExist (second coerceSetBagToArray <$> bs) (go e)
+    go (ECoerc a t e)     = ECoerc (coerceSetBagToArray a) (coerceSetBagToArray t) (go e)
+    go (PKVar k tsu su)   = PKVar k tsu (mapKVarSubst go su)
     go e                  = e
 
--- | Reverse transformation of elabFSetBagZ3: converts array representations back to set/bag operations
-unElabFSetBagZ3 :: Expr -> Expr
-unElabFSetBagZ3 = go
+    -- the element sort of the first set or bag in the signature of a symbol
+    elemSort t = case bkFFunc t of
+      Just (_, ts) | FApp _ x : _ <- filter isSetOrBag ts -> coerceSetBagToArray x
+      _                                                   -> intSort
+    isSetOrBag (FApp s _) = isSet s || isBag s
+    isSetOrBag _          = False
+
+-- | @encodeSetBagApp f t el args@ is the encoding of the saturated application
+-- of the set or bag symbol @f@, whose sort is @t@, to the already encoded
+-- @args@. The sort @el@ is the sort of the elements of the sets or bags.
+encodeSetBagApp :: Symbol -> Sort -> Sort -> [Expr] -> Maybe Expr
+encodeSetBagApp f t el args = case args of
+  [e]
+    | f == Thy.setEmpty -> Just $ constS PFalse
+    | f == Thy.setEmp   -> Just $ PAtom Eq (constS PFalse) e
+    | f == Thy.setSng   -> Just $ thy Thy.arrStoreS [constS PFalse, e, PTrue]
+    | f == Thy.setCom   -> Just $ thy Thy.arrMapNotS [e]
+    | f == Thy.bagEmpty -> Just constB
+  [e1, e2]
+    | f == Thy.setMem   -> Just $ thy Thy.arrSelectS [e2, e1]
+    | f == Thy.setCup   -> Just $ thy Thy.arrMapOrS [e1, e2]
+    | f == Thy.setCap   -> Just $ thy Thy.arrMapAndS [e1, e2]
+    | f == Thy.setAdd   -> Just $ thy Thy.arrStoreS [e2, e1, PTrue]
+    -- A \ B == A /\ ~B
+    | f == Thy.setDif   -> Just $ thy Thy.arrMapAndS [e1, thy Thy.arrMapNotS [e2]]
+    | f == Thy.setSub   -> Just $ PAtom Eq (constS PTrue) (thy Thy.arrMapImpS [e1, e2])
+    | f == Thy.bagCount -> Just $ thy Thy.arrSelectB [e2, e1]
+    | f == Thy.bagSng   -> Just $ thy Thy.arrStoreB [constB, e1, e2]
+    | f == Thy.bagCup   -> Just $ thy Thy.arrMapPlusB [e1, e2]
+    | f == Thy.bagSub   -> Just $ PAtom Eq (constS PTrue) (thy Thy.arrMapLeB [e1, e2])
+    | f == Thy.bagMax   -> Just $ thy Thy.arrMapIteB [thy Thy.arrMapGtB [e1, e2], e1, e2]
+    | f == Thy.bagMin   -> Just $ thy Thy.arrMapIteB [thy Thy.arrMapLeB [e1, e2], e1, e2]
+  _ -> Nothing
   where
-    -- arr_const_s false -> Set_empty
-    go (EApp (EVar f) PFalse)
-      | f == Thy.arrConstS = EVar Thy.setEmpty
-    -- arr_const_s false == e -> Set_emp e
-    go (PAtom Eq (EApp (EVar f) PFalse) e)
-      | f == Thy.arrConstS = EApp (EVar Thy.setEmp) (go e)
-    -- arr_store_s (arr_const_s false) e true -> Set_sng e
-    go (EApp (EApp (EApp (EVar f1) (EApp (EVar f2) PFalse)) e) PTrue)
-      | f1 == Thy.arrStoreS && f2 == Thy.arrConstS = EApp (EVar Thy.setSng) (go e)
-    -- arr_map_not_s e -> Set_com e
-    go (EApp (EVar f) e)
-      | f == Thy.arrMapNotS = EApp (EVar Thy.setCom) (go e)
-    -- arr_const_b 0 -> Bag_empty
-    go (EApp (EVar f) (ECon (I 0)))
-      | f == Thy.arrConstB = EVar Thy.bagEmpty
-    -- arr_select_s e2 e1 -> Set_mem e1 e2
-    go (EApp (EApp (EVar f) e2) e1)
-      | f == Thy.arrSelectS = EApp (EApp (EVar Thy.setMem) (go e1)) (go e2)
-    -- arr_map_or_s e1 e2 -> Set_cup e1 e2
-    go (EApp (EApp (EVar f) e1) e2)
-      | f == Thy.arrMapOrS = EApp (EApp (EVar Thy.setCup) (go e1)) (go e2)
-    -- arr_map_and_s e1 e2 -> Set_cap e1 e2
-    go (EApp (EApp (EVar f) e1) e2)
-      | f == Thy.arrMapAndS = EApp (EApp (EVar Thy.setCap) (go e1)) (go e2)
-    -- arr_store_s e2 e1 true -> Set_add e1 e2
-    go (EApp (EApp (EApp (EVar f) e2) e1) PTrue)
-      | f == Thy.arrStoreS = EApp (EApp (EVar Thy.setAdd) (go e1)) (go e2)
-    -- arr_map_and_s e1 (arr_map_not_s e2) -> Set_dif e1 e2
-    go (EApp (EApp (EVar f1) e1) (EApp (EVar f2) e2))
-      | f1 == Thy.arrMapAndS && f2 == Thy.arrMapNotS = EApp (EApp (EVar Thy.setDif) (go e1)) (go e2)
-    -- arr_const_s true == arr_map_imp_s e1 e2 -> Set_sub e1 e2
-    go (PAtom Eq (EApp (EVar f1) PTrue) (EApp (EApp (EVar f2) e1) e2))
-      | f1 == Thy.arrConstS && f2 == Thy.arrMapImpS = EApp (EApp (EVar Thy.setSub) (go e1)) (go e2)
-    -- arr_select_b e2 e1 -> Bag_count e1 e2
-    go (EApp (EApp (EVar f) e2) e1)
-      | f == Thy.arrSelectB = EApp (EApp (EVar Thy.bagCount) (go e1)) (go e2)
-    -- arr_store_b (arr_const_b 0) e1 e2 -> Bag_sng e1 e2
-    go (EApp (EApp (EApp (EVar f1) (EApp (EVar f2) (ECon (I 0)))) e1) e2)
-      | f1 == Thy.arrStoreB && f2 == Thy.arrConstB = EApp (EApp (EVar Thy.bagSng) (go e1)) (go e2)
-    -- arr_map_plus_b e1 e2 -> Bag_cup e1 e2
-    go (EApp (EApp (EVar f) e1) e2)
-      | f == Thy.arrMapPlusB = EApp (EApp (EVar Thy.bagCup) (go e1)) (go e2)
-    -- arr_const_s true == arr_map_le_b e1 e2 -> Bag_sub e1 e2
-    go (PAtom Eq (EApp (EVar f1) PTrue) (EApp (EApp (EVar f2) e1) e2))
-      | f1 == Thy.arrConstS && f2 == Thy.arrMapLeB = EApp (EApp (EVar Thy.bagSub) (go e1)) (go e2)
-    -- arr_map_ite_b (arr_map_gt_b e1 e2) e1 e2 -> Bag_max e1 e2
-    go (EApp (EApp (EApp (EVar f1) (EApp (EApp (EVar f2) e1a) e2a)) e1b) e2b)
-      | f1 == Thy.arrMapIteB && f2 == Thy.arrMapGtB && e1a == e1b && e2a == e2b
-      = EApp (EApp (EVar Thy.bagMax) (go e1a)) (go e2a)
-    -- arr_map_ite_b (arr_map_le_b e1 e2) e1 e2 -> Bag_min e1 e2
-    go (EApp (EApp (EApp (EVar f1) (EApp (EApp (EVar f2) e1a) e2a)) e1b) e2b)
-      | f1 == Thy.arrMapIteB && f2 == Thy.arrMapLeB && e1a == e1b && e2a == e2b
-      = EApp (EApp (EVar Thy.bagMin) (go e1a)) (go e2a)
-    -- Recursive cases
-    go (EApp e1 e2)       = EApp   (go e1) (go e2)
-    go (ENeg e)           = ENeg   (go e)
-    go (EBin b e1 e2)     = EBin b (go e1) (go e2)
-    go (ELet x e1 e2)     = ELet x (go e1) (go e2)
-    go (EIte e1 e2 e3)    = EIte   (go e1) (go e2) (go e3)
-    go (ECst e t)         = ECst   (go e) t
-    go (ELam b e)         = ELam b (go e)
-    go (ETApp e t)        = ETApp  (go e) t
-    go (ETAbs e t)        = ETAbs  (go e) t
-    go (PAnd es)          = PAnd   (go <$> es)
-    go (POr es)           = POr    (go <$> es)
-    go (PNot e)           = PNot   (go e)
-    go (PImp e1 e2)       = PImp   (go e1) (go e2)
-    go (PIff e1 e2)       = PIff   (go e1) (go e2)
-    go (PAtom r e1 e2)    = PAtom r (go e1) (go e2)
-    go (PAll   bs e)      = PAll bs (go e)
-    go (PExist bs e)      = PExist bs (go e)
-    go (ECoerc a t e)     = ECoerc a t (go e)
-    go (PKVar k tsu su)       = PKVar k tsu (mapKVarSubst go su)
-    go e                  = e
-
-
-elabSorts :: Cfg.ElabFlags -> Expr -> Expr
-elabSorts ef (EApp e1 e2)      = EApp (elabSorts ef e1) (elabSorts ef e2)
-elabSorts ef (ENeg e)          = ENeg (elabSorts ef e)
-elabSorts ef (EBin b e1 e2)    = EBin b (elabSorts ef e1) (elabSorts ef e2)
-elabSorts ef (ELet x e1 e2)    = ELet x (elabSorts ef e1) (elabSorts ef e2)
-elabSorts ef (EIte e1 e2 e3)   = EIte (elabSorts ef e1) (elabSorts ef e2) (elabSorts ef e3)
-elabSorts ef (ECst e s)        = ECst (elabSorts ef e) (coerceSort ef s)
-elabSorts ef (ELam b e)        = ELam b (elabSorts ef e)
-elabSorts ef (ETApp e s)       = ETApp (elabSorts ef e) (coerceSort ef s)
-elabSorts ef (ETAbs e t)       = ETAbs (elabSorts ef e) t
-elabSorts ef (PAnd es)         = PAnd (elabSorts ef <$> es)
-elabSorts ef (POr es)          = POr (elabSorts ef <$> es)
-elabSorts ef (PNot e)          = PNot (elabSorts ef e)
-elabSorts ef (PImp e1 e2)      = PImp (elabSorts ef e1) (elabSorts ef e2)
-elabSorts ef (PIff e1 e2)      = PIff (elabSorts ef e1) (elabSorts ef e2)
-elabSorts ef (PAtom r e1 e2)   = PAtom r (elabSorts ef e1) (elabSorts ef e2)
-elabSorts ef (PAll   bs e)     = PAll bs (elabSorts ef e)
-elabSorts ef (PExist bs e)     = PExist bs (elabSorts ef e)
-elabSorts ef (ECoerc s1 s2 e)  = ECoerc (coerceSort ef s1) (coerceSort ef s2) (elabSorts ef e)
-elabSorts ef (PKVar k tsu su)      = PKVar k tsu (mapKVarSubst (elabSorts ef) su)
-elabSorts _ e                 = e
+    thy g es = L.foldl' EApp (ECst (EVar g) t) es
+    -- the sort of the symbol that builds a constant array is needed by the solver
+    constOf g target v = EApp (ECst (EVar g) (FFunc boolSort target)) v
+    constS = constOf Thy.arrConstS (arraySort el boolSort)
+    constB = constOf Thy.arrConstB (arraySort el intSort) (ECon (I 0))
 
 --------------------------------------------------------------------------------
 -- | 'elabExpr' adds "casts" to decorate polymorphic instantiation sites.
@@ -600,7 +482,7 @@ varCounterRef = unsafePerformIO $ newIORef 42
 runCM0 :: SrcSpan -> Maybe Cfg.ElabFlags -> CheckM a -> Either ChError a
 runCM0 sp mef act = unsafePerformIO $ do
   ref <- newIORef Nothing
-  try (runReaderT act (ChS varCounterRef sp (fromMaybe (Cfg.ElabFlags False False) mef) ref))
+  try (runReaderT act (ChS varCounterRef sp (fromMaybe (Cfg.ElabFlags False) mef) ref))
 
 fresh :: CheckM Int
 fresh = do
@@ -669,17 +551,12 @@ class Checkable a where
 
 instance Checkable Expr where
   check γ e =
-    do ef <- asks chElabF
-       _ <- checkExpr (`lookupSEnvWithDistance` coerceSortEnv ef γ) e
+    do _ <- checkExpr (`lookupSEnvWithDistance` γ) e
        pure ()
 
   checkSort γ s e =
-    do ef <- asks chElabF
-       _ <- checkExpr (`lookupSEnvWithDistance` coerceSortEnv ef γ)
-                      (ECst e (if Cfg.elabSetBag ef then coerceSetBagToArray s' else s'))
+    do _ <- checkExpr (`lookupSEnvWithDistance` γ) (ECst e s)
        pure ()
-   where
-      s' = coerceMapToArray s
 
 instance Checkable SortedReft where
   check γ (RR s (Reft (v, ra))) = check γ' ra

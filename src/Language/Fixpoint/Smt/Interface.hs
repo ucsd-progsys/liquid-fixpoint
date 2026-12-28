@@ -86,6 +86,7 @@ import           Data.Char
 import qualified Data.HashMap.Strict      as M
 import           Data.List                (uncons)
 import           Data.Maybe              (fromMaybe)
+import           Data.Bifunctor          (second)
 import qualified Data.Text                as T
 import qualified Data.Text.Encoding       as TE
 import qualified Data.Text.IO
@@ -193,7 +194,8 @@ command !cmd       = do
   ctxLog <- gets ctxLog
   ctxSolver <- gets ctxSolver
   ctxVerbose <- gets ctxVerbose
-  cmdBS <- liftSym $ runSmt2 cmd
+  cfg <- gets config
+  cmdBS <- liftSym $ runSmt2 (encodeCmdFor cfg cmd)
   forM_ ctxLog $ \h -> lift $ do
     BS.hPutBuilder h cmdBS
     LBS.hPutStr h "\n"
@@ -506,7 +508,8 @@ interact' cmd  = void $ command cmd
 --   `apply`, `coerce`, and `lambda` symbols
 interactDecl' :: HasCallStack => Command -> SmtM ()
 interactDecl' cmd  = do
-  cmdBS <- liftSym $ runSmt2 cmd
+  cfg <- gets config
+  cmdBS <- liftSym $ runSmt2 (encodeCmdFor cfg cmd)
   ctx <- get
   let env = ctxSymEnv ctx
   let ats = funcSortVars (ctxLams ctx) env
@@ -587,3 +590,30 @@ distinctLiterals xts = [ es | (_, es) <- tess ]
     tess             = Misc.groupList [(t, F.expr x) | (x, t) <- xts, notFun t]
     notFun           = not . F.isFunctionSortedReft . (`F.RR` F.trueReft)
     -- _notStr          = not . (F.strSort ==) . F.sr_sort . (`F.RR` F.trueReft)
+
+-- | Z3 has no native sets or bags, so they are encoded as arrays right before
+-- the commands are serialized.
+encodeCmd :: Command -> Command
+encodeCmd cmd = case cmd of
+  DeclData ds         -> DeclData (mapDataDeclSorts coerceSetBagToArray <$> ds)
+  Declare x ts t      -> Declare x (encodeSort <$> ts) (encodeSort t)
+  DefineFunc f xs t e -> DefineFunc f (second encodeSort <$> xs) (encodeSort t) (encodeSetBag e)
+  Assert i e          -> Assert i (encodeSetBag e)
+  AssertAx (TR (Patterns ps) e)
+                      -> AssertAx (TR (Patterns (fmap (fmap encodeSetBag) ps)) (encodeSetBag e))
+  Distinct es         -> Distinct (encodeSetBag <$> es)
+  CMany cs            -> CMany (encodeCmd <$> cs)
+  _                   -> cmd
+
+encodeSort :: SmtSort -> SmtSort
+encodeSort (SSet a)    = SArray (encodeSort a) SBool
+encodeSort (SBag a)    = SArray (encodeSort a) SInt
+encodeSort (SArray a b) = SArray (encodeSort a) (encodeSort b)
+encodeSort (SData c ts) = SData c (encodeSort <$> ts)
+encodeSort s           = s
+
+-- | Encodes the commands for solvers which lack native sets and bags.
+encodeCmdFor :: Config -> Command -> Command
+encodeCmdFor cfg
+  | solver cfg `elem` [Z3, Z3mem] = encodeCmd
+  | otherwise                     = id
