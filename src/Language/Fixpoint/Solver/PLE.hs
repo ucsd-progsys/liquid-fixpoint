@@ -270,7 +270,7 @@ pleTrie t env = do
       , icExVars       = []
       , icGoalVars     = []
       , icNodeVars     = []
-      , icNodeBodies   = []
+      , icNodeRepl     = []
       }
 
 loopT
@@ -376,11 +376,17 @@ ple1 ie@InstEnv{..} ictx i cids acc = do
       (hoisted, kept) = L.partition mentionsExVars $ filter (/= PTrue) $
                           map equalitiesPred $ S.toList exported
       newEqs = S.toList $ S.union (icInitialLHSs ictx) $ S.fromList kept  -- original predicates and unfoldings
-      nodeBody = icNodeBodies ictx ++ hoisted
       binders = case i of
-        Just bid | not (null nodeBody) || not (null (icNodeVars ictx)) ->
+        Just bid | not (null hoisted) || not (null (icNodeVars ictx)) ->
           let (_, _, meta) = lookupBindEnv bid ieBEnv
-           in [NodeBinders (icNodeVars ictx) (pAndNoDedup nodeBody) cids meta]
+           in [NodeBinders
+                 { nbVars = icNodeVars ictx
+                 , nbBody = pAndNoDedup hoisted
+                 , nbRepl = icNodeRepl ictx
+                 , nbCids = cids
+                 , nbMeta = meta
+                 }
+               ]
         _ -> []
       acc' = PleAcc
         { paRes = updCtxRes (paRes acc) i cids newEqs
@@ -465,9 +471,45 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
 ----------------------------------------------------------------------------------------------
 
 resSInfo :: Config -> SymEnv -> SInfo a -> [SubcId] -> InstRes -> [NodeBinders a] -> SInfo a
-resSInfo cfg env info cids res nbs = L.foldl' addBinders info1 (zip [0 :: Int ..] nbs)
+resSInfo cfg env info cids res0 nbs = L.foldl' addBinders info1 (zip [0 :: Int ..] nbs)
   where
-    info1 = strengthenBindsFor info cids res'
+    (info0, res) = L.foldl' replaceBindings (info, res0) nbs
+    info1 = strengthenBindsFor info0 cids res'
+
+    -- Replaces the bindings with existentials by copies that have the
+    -- existentials hoisted (declared as bindings), in the constraints below
+    -- the node. The equalities found for a replaced binding move to its copy.
+    --
+    -- See Note [Existential quantification when unfolding] for an overview.
+    replaceBindings acc NodeBinders{nbRepl = repl, nbCids = cs} =
+      L.foldl' (replaceBinding (S.fromList cs) cs) acc repl
+
+    -- Replaces binding @j@ with a copy with predicate @p@, which is the
+    -- predicate of @j@ with the solutions of kvars applied and the
+    -- existentials hoisted. The variables of the existentials are bound by
+    -- the binders in 'addBinders'.
+    replaceBinding cset cs (si, r) (j, p) =
+      let (x, sr, l) = lookupBindEnv j (bs si)
+
+          -- The predicate must be elaborated knowing the sort of the reft variable.
+          Reft (v, _) = sr_reft sr
+          env' = insertSymEnv v (sr_sort sr) env
+          p' = elaborate (ElabParam (solverFlags cfg) (atLoc dummySpan "PLE hoisted binding") env')
+                 (head (defuncAny cfg env' [unApply p]))
+
+          -- Insert the copy, which has the same name and sort as the original.
+          (j', be) = insertBindEnv x (sr { sr_reft = mapPredReft (const p') (sr_reft sr) }) l (bs si)
+
+          -- The constraints below the node use the copy instead of the original
+          swap c = c { _cenv = insertsIBindEnv [j'] (deleteIBindEnv j (_cenv c)) }
+
+          -- The equalities that hold for the constraints below the node move to
+          -- the copy. The others stay with the original, which remains in use
+          -- by the constraints not below the node.
+          (moved, stay) = L.partition ((`S.isSubsetOf` cset) . snd) (M.lookupDefault [] j r)
+          r' = (if null stay then M.delete j else M.insert j stay) $
+               if null moved then r else M.insert j' moved r
+       in (si { bs = be, cm = L.foldl' (flip (M.adjust swap)) (cm si) cs }, r')
 
     -- Binders are added ancestors first, so their ids are increasing in the
     -- order the SMT solver needs to see them.
@@ -554,7 +596,8 @@ data ICtx    = ICtx
   , icGoalVars :: ExScope                            -- ^ Existential variables of the goal
                                                      -- (only non-empty at leaves)
   , icNodeVars :: ExScope                            -- ^ Existential variables introduced at the current node
-  , icNodeBodies :: [Expr]                           -- ^ Bodies of the existentials introduced at the current node
+  , icNodeRepl :: [(BindId, Expr)]                   -- ^ Bindings of the current node with existentials,
+                                                     -- with the existentials hoisted out (declared as bindings) and the new predicates
   }
 
 -- | The binders PLE adds below a node of the trie to stand for the existentials
@@ -562,6 +605,7 @@ data ICtx    = ICtx
 data NodeBinders a = NodeBinders
   { nbVars  :: ExScope        -- ^ Variables, each bound with the trivial refinement
   , nbBody  :: Expr           -- ^ Facts about the variables, bound in a binding of their own
+  , nbRepl  :: [(BindId, Expr)] -- ^ Bindings to replace below the node, with their new predicates
   , nbCids  :: [SubcId]       -- ^ The constraints below the node
   , nbMeta  :: a
   }
@@ -625,11 +669,17 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
            , icExVars = icExVars ictx ++ hypVars
            , icGoalVars = goalVars
            , icNodeVars = hypVars
-           , icNodeBodies = [ e | (vs, e) <- drop 1 deANFedCands, not (null vs) ]
+           , icNodeRepl = nodeRepl
            }
     , ebs
     )
   where
+    nodeRepl =
+      [ (i, p)
+      | (i, (_, sr)) <- zip delta binds
+      , let (vs, p) = prenexExistentials (reftPred (sr_reft sr))
+      , not (null vs)
+      ]
     goalVars = concat $ take 1 $ map fst deANFedCands
     hypVars  = concatMap fst $ drop 1 deANFedCands
     ebs = goalVars ++ hypVars
@@ -1792,18 +1842,24 @@ checkFuel f = do
 -- 5. When PLE is finished, the existential variables become bindings in the
 --    environments of the constraints under the node that introduced them
 --    ('NodeBinders'): one binding @v : {true}@ for each variable, and a
---    binding holding the bodies of the existentials together with the
---    unfoldings that mention the variables. A variable bound in the
---    environment is universally quantified when the constraint is checked,
---    which is equivalent to an existential in the hypotheses.
+--    binding holding the unfoldings that mention the variables.
 --
 --    @v0 : {true}, v1 : {true}, v2 : {true},
---     ple_b : {(f v0 v1 = v0 < v1) && (g v2 v1 = v2 > v1) && (f v0 v1 || g v2 v1)}@
+--     ple_b : {(f v0 v1 = v0 < v1) && (g v2 v1 = v2 > v1)}@
+--
+--     The old binding containing the existential is copied to make it use the
+--     new bindings instead
+--
+--     @bind_copy : {f v0 v1 || g v2 v1}@
+--
+--    At this point, the old binding might be deleted if it is not needed by
+--    any constraints.
 --
 --    Facts that don't mention existential variables go to the bindings where
 --    they were found, as usual. Fresh names are numbered globally
 --    ('paCounter'), so no two binders share a name. The new variables are
 --    declared to the SMT solver at the end of 'instantiate'.
+--
 -- The existential variables of the goal are in scope only at the leaves.
 -- Unfoldings that mention them are not returned ('icGoalVars').
 
