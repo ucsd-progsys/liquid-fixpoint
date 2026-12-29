@@ -106,12 +106,16 @@ substFromClasses g m = Su (HM.fromList [ (x, ex k) | (x, k) <- Map.toList m ])
   where ex = EG.extractor g
 
 sameHead :: Head -> Head -> Bool
-sameHead h h' = case (h, h') of
-  (HFun s, HFun s')     -> unqualified s == unqualified s'
-  (HLeaf e, HLeaf e')   -> e == e' || sameVar e e'
-  (HTApp _, HTApp _)    -> True
-  _                     -> h == h'
+sameHead h h' = case (funSym h, funSym h') of
+  (Just s, Just s') -> unqualified s == unqualified s'
+  _ -> case (h, h') of
+    (HLeaf e, HLeaf e')   -> e == e' || sameVar e e'
+    (HTApp _, HTApp _)    -> True
+    _                     -> h == h'
   where
+    funSym (HFun s)    = Just s
+    funSym (HFunC s _) = Just s
+    funSym _           = Nothing
     sameVar (EVar s) (EVar s') = unqualified s == unqualified s'
     sameVar _ _                = False
 

@@ -74,6 +74,7 @@ type ClassId = Int
 data Head
   = HLeaf Expr         -- ^ A variable, a constant or an opaque expression
   | HFun Symbol        -- ^ A function symbol applied to one or more arguments
+  | HFunC Symbol Sort  -- ^ Like 'HFun', for a function symbol with a cast
   | HAppN              -- ^ Application of a non-variable head; the head is the first child
   | HNeg
   | HBin Bop
@@ -133,6 +134,7 @@ decompose :: Expr -> (Head, [Expr])
 decompose e = case e of
   EApp _ _ -> case spine e [] of
     (EVar s, as) -> (HFun s, as)
+    (ECst (EVar s) srt, as) -> (HFunC s srt, as)
     (h, as)      -> (HAppN, h : as)
   ENeg a       -> (HNeg, [a])
   EBin o a b   -> (HBin o, [a, b])
@@ -155,6 +157,7 @@ mkExpr :: Head -> [Expr] -> Expr
 mkExpr h as = case (h, as) of
   (HLeaf e, _)       -> e
   (HFun s, _)        -> L.foldl' EApp (EVar s) as
+  (HFunC s srt, _)   -> L.foldl' EApp (ECst (EVar s) srt) as
   (HAppN, f : rest)  -> L.foldl' EApp f rest
   (HNeg, [a])        -> ENeg a
   (HBin o, [a, b])   -> EBin o a b

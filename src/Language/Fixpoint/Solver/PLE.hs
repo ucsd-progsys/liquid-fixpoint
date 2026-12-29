@@ -281,6 +281,7 @@ pleTrie t env = do
       , icEmitted      = mempty
       , icInstEqs      = mempty
       , icLemmaSts     = Nothing
+      , icPendEqs      = []
       , icRwCids       = []
       }
 
@@ -471,7 +472,7 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
                 (candss, us) <- evalCands ictx' i cands
                 let noCandidateChanged = and $ zipWith (eqCand cands) candss cands
                     unknownEqs = S.difference us (icEquals ictx)
-                if S.null unknownEqs && noCandidateChanged then
+                if S.null unknownEqs && noCandidateChanged && null (icPendEqs ictx) then
                   return ictx
                 else do
                   ctx' <- gets evKCtx
@@ -479,6 +480,7 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
                   let eqsSMT = S.map (evalToSMT "evalCandsLoop" cfg ctx' exVars) unknownEqs
                       ictx'' = ictx
                         { icEquals = S.union (icEquals ictx) unknownEqs
+                        , icPendEqs = icPendEqs ictx ++ S.toList unknownEqs
                         , icAssms  = S.filter (not . isTautoPred) eqsSMT
                         }
                   ocA <- gets evOCAlgebra
@@ -523,7 +525,7 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
     -- Matches the candidates against the lemmas with hypotheses or
     -- non-equational conclusions and asserts the new instantiations.
     feedLemmas ictx
-      | null lemmas = return ictx
+      | null lemmas = return ictx { icPendEqs = [] }
       | otherwise = do
           ctx' <- gets evKCtx
           exVars <- gets evExVars
@@ -548,13 +550,16 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
                   foldM (\acc (e, p, _) -> Lemmas.addOne ops sorts (Lemmas.Candidate e p oc) acc)
                         (s { Lemmas.lsFed = S.insert (top, pol) (Lemmas.lsFed s) }, es, cs)
                         (getCandidates (M.singleton top pol))
-          (st, es, cs) <- foldM feedTop (st0, [], []) (M.toList (icCands ictx))
+          acc0 <- if null (icPendEqs ictx) then return (st0, [], [])
+                  else Lemmas.addEqualities ops sorts (icPendEqs ictx) (st0, [], [])
+          (st, es, cs) <- foldM feedTop acc0 (M.toList (icCands ictx))
           let fs = S.fromList [ emittedFormula il | Lemmas.Emission _ il <- es ]
               new = M.fromListWith (<>) [ (Lemmas.cdExpr c, Lemmas.cdPol c) | c <- cs ]
               eqs = S.fromList [ InstEq l r (Lemmas.ilHyps il) | Lemmas.Emission _ il <- es, Just (l, r) <- [Lemmas.ilEq il] ]
               smtFs = S.map (toSMT "lemma" cfg ctx' exVars) fs
           return ictx
             { icLemmaSts = Just st
+            , icPendEqs  = [ (l, r) | Lemmas.Emission _ il <- es, null (Lemmas.ilHyps il), Just (l, r) <- [Lemmas.ilEq il] ]
             , icAssms    = S.union (icAssms ictx) (S.filter (not . isTautoPred) smtFs)
             , icEmitted  = S.union (icEmitted ictx) fs
             , icInstEqs  = S.union (icInstEqs ictx) eqs
@@ -731,6 +736,7 @@ data ICtx    = ICtx
   , icEmitted :: S.HashSet Expr                      -- ^ Instantiated lemmas with hypotheses or non-equational conclusions
   , icInstEqs :: S.HashSet InstEq                    -- ^ Instantiated equality lemmas, used as conditional rewrites by REST
   , icLemmaSts :: Maybe (Lemmas.LemmaState OCType)   -- ^ State of the lemma engine, shared by the nodes of a path of the trie
+  , icPendEqs :: [(Expr, Expr)]                      -- ^ Equalities known at the node that the lemma engine has not seen yet
   , icRwCids :: [SubcId]                             -- ^ The constraints below the current node (just the current one at a leaf)
   }
 
@@ -805,10 +811,18 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
            , icGoalVars = goalVars
            , icNodeVars = hypVars
            , icNodeRepl = nodeRepl
+           , icPendEqs = icPendEqs ictx ++ hypEqs ++ M.toList econsts
            }
     , ebs
     )
   where
+    -- The unconditional equalities among the hypotheses of the node
+    hypEqs =
+      [ (a, b)
+      | (_, e) <- drop 1 deANFedCands
+      , c <- conjuncts e
+      , Just (a, b) <- [Lemmas.isEquality c]
+      ]
     nodeRepl =
       [ (i, p)
       | (i, (_, sr)) <- zip delta binds

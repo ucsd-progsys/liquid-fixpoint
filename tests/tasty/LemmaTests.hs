@@ -181,6 +181,7 @@ candidateTests = testGroup "getCandidates"
       , icEmitted = mempty
       , icInstEqs = mempty
       , icLemmaSts = Nothing
+      , icPendEqs = []
       , icRwCids = []
       }
 
