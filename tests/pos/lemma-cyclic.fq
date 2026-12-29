@@ -1,0 +1,16 @@
+// The instance h 0 = 0 equates 0 with an expression that contains it. Using
+// it from right to left (0 => h 0 => h (h 0) ...) never terminates unless
+// the termination check is enabled.
+fixpoint "--rewrite"
+fixpoint "--rw-termination"
+constant h : (func(0, [int; int]))
+constant p : (func(0, [int; bool]))
+autorewrite 1 {x : int | p x} = { h 0 = 0 }
+expand [1 : True]
+rewrite [1 : 1]
+bind 0 a : {v : int | p a}
+constraint:
+  env [0]
+  lhs {v : int | true}
+  rhs {v : int | h 0 = 0}
+  id 1 tag []
