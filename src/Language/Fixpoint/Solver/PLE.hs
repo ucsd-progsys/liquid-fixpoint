@@ -54,7 +54,7 @@ import Language.REST.ExploredTerms as ExploredTerms
 import Language.REST.RuntimeTerm as RT
 import Language.REST.SMT (withZ3, SolverHandle)
 
-import           Control.Monad (filterM, foldM, forM_, when, replicateM, zipWithM)
+import           Control.Monad (filterM, foldM, forM_, when, replicateM)
 import           Control.Monad.State
 import           Control.Monad.Trans.Maybe
 import           Data.Bifunctor (second)
@@ -87,15 +87,20 @@ instantiate cfg scope fi' mSol subcIds = do
                (\i c -> isPleCstr aEnv i c && maybe True (i `L.elem`) subcIds)
                (cm info)
     let t  = mkCTrie (M.toList cs)                                          -- 1. BUILD the Trie
-    res   <- withRESTSolver $ \solver -> do
+    (res, nbs) <- withRESTSolver $ \solver -> do
                ctx <- get
-               (res, ctx') <- liftIO $ withProgressM (`runStateT` ctx) (1 + M.size cs) $ do
+               (r, ctx') <- liftIO $ withProgressM (`runStateT` ctx) (1 + M.size cs) $ do
                  env <- instEnv cfg scope info mSol cs solver
                  pleTrie t env                                              -- 2. TRAVERSE Trie to compute InstRes
                put ctx'
-               return res
-    liftIO $ savePLEEqualities cfg info sEnv res
-    let info' = resSInfo cfg sEnv info checked res                          -- 3. STRENGTHEN SInfo using InstRes
+               return r
+    -- The new binders must be known to the SMT solver for the final check.
+    let exVars = concatMap nbVars nbs
+        sEnv'  = insertsSymEnv sEnv exVars
+    modify $ \c -> c { SMT.ctxSymEnv = insertsSymEnv (SMT.ctxSymEnv c) exVars }
+    SMT.smtDecls $ elaborate (ElabParam (solverFlags cfg) "instantiate: existentials" sEnv') exVars
+    liftIO $ savePLEEqualities cfg info sEnv' res nbs
+    let info' = resSInfo cfg sEnv' info checked res nbs                     -- 3. STRENGTHEN SInfo using InstRes
     return fi' { bs = bs info', cm = cm info' }
   where
     withRESTSolver :: (Maybe SolverHandle -> SmtM a) -> SmtM a
@@ -107,8 +112,11 @@ instantiate cfg scope fi' mSol subcIds = do
     info = normalize fi'
     checked = Mb.fromMaybe (M.keys (cm info)) subcIds
 
-savePLEEqualities :: Config -> SInfo a -> SymEnv -> InstRes -> IO ()
-savePLEEqualities cfg info sEnv res = when (save cfg) $ do
+-- | Saves the equalities found for each constraint. This includes the
+-- equalities about hoisted existential variables, which live in the body
+-- binders in @nbs@ rather than in 'InstRes'.
+savePLEEqualities :: Config -> SInfo a -> SymEnv -> InstRes -> [NodeBinders b] -> IO ()
+savePLEEqualities cfg info sEnv res nbs = when (save cfg) $ do
     let fq   = queryFile Files.Fq cfg ++ ".ple"
     putStrLn $ "\nSaving PLE equalities: "   ++ fq ++ "\n"
     Misc.ensurePath fq
@@ -118,10 +126,11 @@ savePLEEqualities cfg info sEnv res = when (save cfg) $ do
       map renderConstraintRewrite constraint_equalities
   where
     equalitiesPerConstraint (cid, c) =
-      (cid, L.sort [ e | i <- elemsIBindEnv (senv c)
+      (cid, L.sort ([ e | i <- elemsIBindEnv (senv c)
                        , (e, cs) <- M.lookupDefault [] i res
                        , cid `S.member` cs
-                       ])
+                       ] ++
+                       [ nbBody nb | nb <- nbs, cid `L.elem` nbCids nb ]))
     elabParam = ElabParam (solverFlags cfg) "savePLEEqualities" sEnv
     renderConstraintRewrite (cid, eqs) =
       "constraint id" <+> text (show cid ++ ":")
@@ -172,7 +181,7 @@ instEnv cfg scope info s cs restSolver = do
               { evEnv = SMT.ctxSymEnv ctx
               , evElabF = ef
               , evKCtx = ctx
-              , evExScope = []
+              , evExVars = []
               , evPendingUnfoldings = mempty
               , evNewEqualities = mempty
               , evSMTCache = mempty
@@ -241,11 +250,13 @@ mkCTrie ics  = T.fromList [ (cBinds c, i) | (i, c) <- ics ]
 
 ----------------------------------------------------------------------------------------------
 -- | Step 2: @pleTrie@ walks over the @CTrie@ to actually do the incremental-PLE
-pleTrie :: Loc a => CTrie -> InstEnv a -> SmtM InstRes
-pleTrie t env = loopT env ctx0 diff0 Nothing res0 t
+pleTrie :: Loc a => CTrie -> InstEnv a -> SmtM (InstRes, [NodeBinders a])
+pleTrie t env = do
+    acc <- loopT env ctx0 diff0 Nothing acc0 t
+    return (paRes acc, reverse (paBinders acc))
   where
     diff0        = []
-    res0         = M.empty
+    acc0         = PleAcc { paRes = M.empty, paBinders = [], paCounter = 0 }
     ctx0         = ICtx
       { icAssms              = mempty
       , icCands              = mempty
@@ -260,6 +271,10 @@ pleTrie t env = loopT env ctx0 diff0 Nothing res0 t
       , icLocalRewritesFlag  = localRewrites  $ ieCfg env
       , icFreshExistentialCounter = 0
       , icInitialLHSs  = mempty
+      , icExVars       = []
+      , icGoalVars     = []
+      , icNodeVars     = []
+      , icNodeRepl     = []
       }
 
 loopT
@@ -269,15 +284,15 @@ loopT
   -> Diff         -- ^ The longest path suffix without forks in reverse order
   -> Maybe BindId -- ^ bind id of the branch ancestor of the trie if any.
                   --   'Nothing' when this is the top-level trie.
-  -> InstRes
+  -> PleAcc a
   -> CTrie
-  -> SmtM InstRes
-loopT env ictx delta i res t = case t of
-  T.Node []  -> return res
-  T.Node [b] -> loopB env ictx delta i res b
-  T.Node bs  -> withAssms env ictx delta Nothing (Just t) $ \ictx' -> do
-                  (ictx'', env'', res') <- ple1 env ictx' i (collectConstraints t) res
-                  foldM (loopB env'' ictx'' [] i) res' bs
+  -> SmtM (PleAcc a)
+loopT env ictx delta i acc t = case t of
+  T.Node []  -> return acc
+  T.Node [b] -> loopB env ictx delta i acc b
+  T.Node bs  -> withAssms env (withCounter acc ictx) delta Nothing (Just t) $ \ictx' -> do
+                  (ictx'', env'', acc') <- ple1 env ictx' i (collectConstraints t) acc
+                  foldM (loopB env'' ictx'' [] i) acc' bs
 
 loopB
   :: Loc a
@@ -286,14 +301,17 @@ loopB
   -> Diff         -- ^ The longest path suffix without forks in reverse order
   -> Maybe BindId -- ^ bind id of the branch ancestor of the branch if any.
                   --   'Nothing' when this is a branch of the top-level trie.
-  -> InstRes
+  -> PleAcc a
   -> CBranch
-  -> SmtM InstRes
-loopB env ictx delta iMb res b = case b of
-  T.Bind i t -> loopT env ictx (i:delta) (Just i) res t
-  T.Val cid  -> withAssms env ictx delta (Just cid) Nothing $ \ictx' -> do
+  -> SmtM (PleAcc a)
+loopB env ictx delta iMb acc b = case b of
+  T.Bind i t -> loopT env ictx (i:delta) (Just i) acc t
+  T.Val cid  -> withAssms env (withCounter acc ictx) delta (Just cid) Nothing $ \ictx' -> do
                   liftIO progressTick
-                  (\(_, _, r) -> r) <$> ple1 env ictx' iMb [cid] res
+                  (\(_, _, r) -> r) <$> ple1 env ictx' iMb [cid] acc
+
+withCounter :: PleAcc a -> ICtx -> ICtx
+withCounter acc ictx = ictx { icFreshExistentialCounter = paCounter acc }
 
 collectConstraints :: CTrie -> [SubcId]
 collectConstraints = go
@@ -345,25 +363,48 @@ withAssms env ctx delta cidMb mCTrie act = do
 --
 -- The equalities are recorded for the binding @i@ and the constraints @cids@
 -- under the node.
-ple1 :: InstEnv a -> ICtx -> Maybe BindId -> [SubcId] -> InstRes -> SmtM (ICtx, InstEnv a, InstRes)
-ple1 ie@InstEnv{..} ictx i cids res = do
+ple1 :: InstEnv a -> ICtx -> Maybe BindId -> [SubcId] -> PleAcc a -> SmtM (ICtx, InstEnv a, PleAcc a)
+ple1 ie@InstEnv{..} ictx i cids acc = do
   ctx <- get
-  (ictx', env) <- liftIO $ runStateT (evalCandsLoop ieCfg ictx ieKnowl) (ieEvEnv { evKCtx = ctx })
+  (ictx', env) <- liftIO $ runStateT (evalCandsLoop ieCfg ictx ieKnowl)
+                    (ieEvEnv { evKCtx = ctx, evExVars = icExVars ictx ++ icGoalVars ictx })
   put $ evKCtx env
   let pendings = collectPendingUnfoldings env (icSubcId ictx)
-      newEqs =
-        reconstructExistentials
-          (M.intersectionWith S.union (icInitialLHSs ictx) $         -- add original predicates
-           M.map (S.map equalitiesPred) $                            -- construct equalities
-           M.unionWith S.union pendings $                            -- pending unfoldings if any
-           M.unionWith S.difference (icEquals ictx') (icEquals ictx) -- new equalities only
-          )
-  return (ictx', ie { ieEvEnv = env }, updCtxRes res i cids newEqs)
+      goalVarNames = S.fromList $ map fst $ icGoalVars ictx
+      -- Facts that mention existential variables of the goal are not exported.
+      exported = (if S.null goalVarNames then id else S.filter (S.null . S.intersection goalVarNames . eqSymbols)) $
+                   S.union pendings $                            -- pending unfoldings if any
+                   S.difference (icEquals ictx') (icEquals ictx) -- new equalities only
+      exVarNames = S.fromList $ map fst $ icExVars ictx
+      mentionsExVars = any (`S.member` exVarNames) . S.toList . exprSymbolsSet
+      (hoisted, kept) = L.partition mentionsExVars $ filter (/= PTrue) $
+                          map equalitiesPred $ S.toList exported
+      newEqs = S.toList $ S.union (icInitialLHSs ictx) $ S.fromList kept  -- original predicates and unfoldings
+      binders = case i of
+        Just bid | not (null hoisted) || not (null (icNodeVars ictx)) ->
+          let (_, _, meta) = lookupBindEnv bid ieBEnv
+           in [NodeBinders
+                 { nbVars = icNodeVars ictx
+                 , nbBody = pAndNoDedup hoisted
+                 , nbRepl = icNodeRepl ictx
+                 , nbCids = cids
+                 , nbMeta = meta
+                 }
+               ]
+        _ -> []
+      acc' = PleAcc
+        { paRes = updCtxRes (paRes acc) i cids newEqs
+        , paBinders = binders ++ paBinders acc
+        , paCounter = icFreshExistentialCounter ictx'
+        }
+  return (ictx', ie { ieEvEnv = env }, acc')
   where
+    eqSymbols (e1, e2) = S.union (exprSymbolsSet e1) (exprSymbolsSet e2)
+
     -- Pending unfoldings (i.e. with undecided guards) are collected only
     -- when we reach a leaf in the Trie, and only if the user asked for them.
     collectPendingUnfoldings env (Just _) | pleUndecGuards ieCfg =
-      M.map (S.fromList . M.toList) (evPendingUnfoldings env)
+      S.fromList $ M.toList $ evPendingUnfoldings env
     collectPendingUnfoldings _ _ = mempty
 
 evalToSMT :: String -> Config -> SMT.Context -> [(Symbol, Sort)] -> (Expr, Expr) -> Pred
@@ -388,32 +429,28 @@ evalCandsLoop :: Config -> ICtx -> Knowledge -> EvalST ICtx
 evalCandsLoop cfg ictx0 γ = go ictx0 0
   where
     go :: ICtx -> Int -> EvalST ICtx
-    go ictx _ | all null (icCands ictx) = return ictx
+    go ictx _ | null (icCands ictx) = return ictx
     go ictx i = do
       inconsistentEnv <- testForInconsistentEnvironment
       if inconsistentEnv
         then return ictx
         else do liftSMT $ SMT.smtAssertDecl $ pAndNoDedup $ S.toList $ icAssms ictx
                 let ictx' = ictx { icAssms = mempty }
-                    (scopes, candSets) = unzip $ M.toList $ icCands ictx
-                    cands = map S.toList candSets
-                (candss, uss) <- unzip <$> zipWithM (evalCand ictx' i) scopes cands
-                let noCandidateChanged = all and $ zipWith (zipWith eqCand) candss cands
-                    unknownEqs = M.unionWith S.difference (M.fromList (zip scopes uss)) (icEquals ictx)
-                if all null unknownEqs && noCandidateChanged then
+                    cands = S.toList $ icCands ictx
+                (candss, us) <- evalCands ictx' i cands
+                let noCandidateChanged = and $ zipWith eqCand candss cands
+                    unknownEqs = S.difference us (icEquals ictx)
+                if S.null unknownEqs && noCandidateChanged then
                   return ictx
                 else do
                   ctx' <- gets evKCtx
-                  let eqsSMT =
-                        S.unions $ M.elems $
-                          M.mapWithKey
-                            (\scope -> S.map $ evalToSMT "evalCandsLoop" cfg ctx' scope)
-                            unknownEqs
+                  exVars <- gets evExVars
+                  let eqsSMT = S.map (evalToSMT "evalCandsLoop" cfg ctx' exVars) unknownEqs
                       ictx'' = ictx
-                        { icEquals = M.unionWith S.union (icEquals ictx) unknownEqs
+                        { icEquals = S.union (icEquals ictx) unknownEqs
                         , icAssms  = S.filter (not . isTautoPred) eqsSMT
                         }
-                  go (ictx'' { icCands = M.fromList $ zip scopes (map (S.fromList . concat) candss) }) (i + 1)
+                  go (ictx'' { icCands = S.fromList (concat candss) }) (i + 1)
 
     testForInconsistentEnvironment :: EvalST Bool
     testForInconsistentEnvironment =
@@ -422,8 +459,8 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
     eqCand [e0] e1 = e0 == e1
     eqCand _ _ = False
 
-    evalCand :: ICtx -> Int -> ExScope -> [Expr] -> EvalST ([[Expr]], S.HashSet (Expr, Expr))
-    evalCand ictx i scope es = withExScope scope $ mapM (evalOne γ ictx i) es >>= collectEqs
+    evalCands :: ICtx -> Int -> [Expr] -> EvalST ([[Expr]], S.HashSet (Expr, Expr))
+    evalCands ictx i es = mapM (evalOne γ ictx i) es >>= collectEqs
 
     collectEqs :: [[Expr]] -> EvalST ([[Expr]], S.HashSet (Expr, Expr))
     collectEqs es = do
@@ -432,22 +469,71 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
       modify $ \st -> st { evNewEqualities = mempty }
       return (es, newEqs)
 
-    withExScope :: ExScope -> EvalST a -> EvalST a
-    withExScope s m = do
-      env <- get
-      put $ env { evExScope = s }
-      r <- m
-      modify $ \st -> st { evExScope = evExScope env }
-      return r
-
 
 ----------------------------------------------------------------------------------------------
 -- | Step 3: @resSInfo@ uses incremental PLE result @InstRes@ to produce the strengthened SInfo
 ----------------------------------------------------------------------------------------------
 
-resSInfo :: Config -> SymEnv -> SInfo a -> [SubcId] -> InstRes -> SInfo a
-resSInfo cfg env info cids res = strengthenBindsFor info cids res'
+resSInfo :: Config -> SymEnv -> SInfo a -> [SubcId] -> InstRes -> [NodeBinders a] -> SInfo a
+resSInfo cfg env info cids res0 nbs = L.foldl' addBinders info1 (zip [0 :: Int ..] nbs)
   where
+    (info0, res) = L.foldl' replaceBindings (info, res0) nbs
+    info1 = strengthenBindsFor info0 cids res'
+
+    -- Replaces the bindings with existentials by copies that have the
+    -- existentials hoisted (declared as bindings), in the constraints below
+    -- the node. The equalities found for a replaced binding move to its copy.
+    --
+    -- See Note [Existential quantification when unfolding] for an overview.
+    replaceBindings acc NodeBinders{nbRepl = repl, nbCids = cs} =
+      L.foldl' (replaceBinding (S.fromList cs) cs) acc repl
+
+    -- Replaces binding @j@ with a copy with predicate @p@, which is the
+    -- predicate of @j@ with the solutions of kvars applied and the
+    -- existentials hoisted. The variables of the existentials are bound by
+    -- the binders in 'addBinders'.
+    replaceBinding cset cs (si, r) (j, p) =
+      let (x, sr, l) = lookupBindEnv j (bs si)
+
+          -- The predicate must be elaborated knowing the sort of the reft variable.
+          Reft (v, _) = sr_reft sr
+          env' = insertSymEnv v (sr_sort sr) env
+          p' = elaborate (ElabParam (solverFlags cfg) (atLoc dummySpan "PLE hoisted binding") env')
+                 (head (defuncAny cfg env' [unApply p]))
+
+          -- Insert the copy, which has the same name and sort as the original.
+          (j', be) = insertBindEnv x (sr { sr_reft = mapPredReft (const p') (sr_reft sr) }) l (bs si)
+
+          -- The constraints below the node use the copy instead of the original
+          swap c = c { _cenv = insertsIBindEnv [j'] (deleteIBindEnv j (_cenv c)) }
+
+          -- The equalities that hold for the constraints below the node move to
+          -- the copy. The others stay with the original, which remains in use
+          -- by the constraints not below the node.
+          (moved, stay) = L.partition ((`S.isSubsetOf` cset) . snd) (M.lookupDefault [] j r)
+          r' = (if null stay then M.delete j else M.insert j stay) $
+               if null moved then r else M.insert j' moved r
+       in (si { bs = be, cm = L.foldl' (flip (M.adjust swap)) (cm si) cs }, r')
+
+    -- Binders are added ancestors first, so their ids are increasing in the
+    -- order the SMT solver needs to see them.
+    --
+    -- See Note [Existential quantification when unfolding] for an overview.
+    addBinders si (n, NodeBinders{nbVars = vars, nbBody = body, nbCids = cs, nbMeta = meta}) =
+      let -- Insert the bindings for the existential variables, each with the trivial refinement.
+          (vIds, be1) = L.foldl'
+            (\(is, be) (x, s) -> let (j, be') = insertBindEnv x (trueSortedReft s) meta be in (is ++ [j], be'))
+            ([], bs si) vars
+
+          -- Create the binding for the body of the existentials, which is a conjunction of the facts about the variables.
+          body' = elaborate (ElabParam (solverFlags cfg) (atLoc dummySpan "PLE existential body") env)
+                    (head (defuncAny cfg env [body]))
+          (bId, be2) = insertBindEnv (existSymbol "ple_b" (fromIntegral n)) (RR boolSort (Reft (wildcard, body'))) meta be1
+
+          -- Insert the bind id in the constraints that need it
+          add c = c { _cenv = insertsIBindEnv (vIds ++ [bId]) (_cenv c) }
+       in si { bs = be2, cm = L.foldl' (flip (M.adjust add)) (cm si) cs }
+
     -- Like @res@, but all of the expressions have been elaborated and defunctionalized.
     res' = M.fromList $ zipWith (\es (i, ecs) -> (i, zip es (map snd ecs))) ps'' resList
 
@@ -480,14 +566,22 @@ data InstEnv a = InstEnv
   , ieSol :: Maybe Solution
   }
 
+-- | What the traversal of the trie accumulates.
+data PleAcc a = PleAcc
+  { paRes     :: InstRes
+  , paBinders :: [NodeBinders a]  -- ^ Latest first
+  , paCounter :: Int              -- ^ Counter for fresh names of existentials,
+                                  -- shared by all the branches
+  }
+
 ----------------------------------------------------------------------------------------------
 -- | @ICtx@ is the local information -- at each trie node -- obtained by incremental PLE
 ----------------------------------------------------------------------------------------------
 
 data ICtx    = ICtx
   { icAssms              :: S.HashSet Pred           -- ^ Equalities converted to SMT format
-  , icCands              :: M.HashMap ExScope (S.HashSet Expr)  -- ^ "Candidates" for unfolding
-  , icEquals             :: M.HashMap ExScope EvEqualities      -- ^ Accumulated equalities
+  , icCands              :: S.HashSet Expr           -- ^ "Candidates" for unfolding
+  , icEquals             :: EvEqualities             -- ^ Accumulated equalities
   , icSimpl              :: !ConstMap                -- ^ Map of expressions to constants
   , icSubcId             :: Maybe SubcId             -- ^ Current subconstraint ID
   , icANFs               :: [[(Symbol, SortedReft)]] -- Hopefully contain only ANF things
@@ -500,8 +594,24 @@ data ICtx    = ICtx
   , icExtensionalityFlag :: Bool                     -- ^ True if the extensionality flag is turned on
   , icLocalRewritesFlag  :: Bool                     -- ^ True if the local rewrites flag is turned on
   , icFreshExistentialCounter :: Int                 -- ^ Counter to generate fresh names for existentials
-  , icInitialLHSs :: M.HashMap ExScope (S.HashSet Expr)
-                                                     -- ^ LHS candidates before any unfoldings
+  , icInitialLHSs :: S.HashSet Expr                  -- ^ LHS candidates before any unfoldings
+  , icExVars :: ExScope                              -- ^ Existential variables of the hypotheses
+                                                     -- along the path to the current node
+  , icGoalVars :: ExScope                            -- ^ Existential variables of the goal
+                                                     -- (only non-empty at leaves)
+  , icNodeVars :: ExScope                            -- ^ Existential variables introduced at the current node
+  , icNodeRepl :: [(BindId, Expr)]                   -- ^ Bindings of the current node with existentials,
+                                                     -- with the existentials hoisted out (declared as bindings) and the new predicates
+  }
+
+-- | The binders PLE adds below a node of the trie to stand for the existentials
+-- of kvar solutions. See Note [Existential quantification when unfolding].
+data NodeBinders a = NodeBinders
+  { nbVars  :: ExScope        -- ^ Variables, each bound with the trivial refinement
+  , nbBody  :: Expr           -- ^ Facts about the variables, bound in a binding of their own
+  , nbRepl  :: [(BindId, Expr)] -- ^ Bindings to replace below the node, with their new predicates
+  , nbCids  :: [SubcId]       -- ^ The constraints below the node
+  , nbMeta  :: a
   }
 
 ----------------------------------------------------------------------------------------------
@@ -514,12 +624,6 @@ data ICtx    = ICtx
 ----------------------------------------------------------------------------------------------
 
 type InstRes = M.HashMap BindId [(Expr, S.HashSet SubcId)]
-
-----------------------------------------------------------------------------------------------
--- | @Unfold is the result of running PLE at a single equality;
---     (e, [(e1, e1')...]) is the source @e@ and the (possible empty)
---   list of PLE-generated equalities (e1, e1') ...
-----------------------------------------------------------------------------------------------
 
 type CTrie   = T.Trie   SubcId
 type CBranch = T.Branch SubcId
@@ -558,27 +662,38 @@ updCtx
   -> (ICtx, [(Symbol, Sort)])
 updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
     ( ictx { icAssms  = S.fromList ctxEqs
-           , icCands  = M.unionWith S.union candsPerExScope (icCands ictx)
+           , icCands  = S.union candsAll (icCands ictx)
            , icSimpl  = icSimpl ictx <> econsts
            , icSubcId = cidMb
            , icANFs   = anfBinds
            , icLRWs   = mconcat $ icLRWs ictx : newLRWs
            , icBindIds = ibinds
            , icFreshExistentialCounter = existentialCounter
-           , icInitialLHSs = M.unionWith S.union candsPerExScopeNoRHS (icInitialLHSs ictx)
+           , icInitialLHSs = S.union candsNoRHS (icInitialLHSs ictx)
+           , icExVars = icExVars ictx ++ hypVars
+           , icGoalVars = goalVars
+           , icNodeVars = hypVars
+           , icNodeRepl = nodeRepl
            }
     , ebs
     )
   where
-    ebs = concat (M.keys candsPerExScope)
+    nodeRepl =
+      [ (i, p)
+      | (i, (_, sr)) <- zip delta binds
+      , let (vs, p) = prenexExistentials (reftPred (sr_reft sr))
+      , not (null vs)
+      ]
+    goalVars = concat $ take 1 $ map fst deANFedCands
+    hypVars  = concatMap fst $ drop 1 deANFedCands
+    ebs = goalVars ++ hypVars
     ibinds = insertsIBindEnv delta (icBindIds ictx)
     cands     = rhs:es
     anfBinds  = bs : icANFs ictx
     econsts   = M.fromList $ findConstants ieKnowl es
-    ctxEqs    = toSMT "updCtx" ieCfg ieSMT ebs <$> L.nub
+    ctxEqs    = toSMT "updCtx" ieCfg ieSMT (icExVars ictx ++ ebs) <$> L.nub
                   [ c
-                  | (_, s) <- drop 1 deANFedCands
-                  , e <- S.toList s
+                  | (_, e) <- drop 1 deANFedCands
                   , c <- conjuncts e
                   , not (isTautoPred c)
                   ]
@@ -596,11 +711,10 @@ updCtx cfg InstEnv{..} ieSMT ictx delta cidMb mCTrie =
     subMb     = getCstr ieCstrs <$> cidMb
     newLRWs   = Mb.mapMaybe (`lookupLocalRewrites` ieLRWs) delta
 
-    candsPerExScopeNoRHS = M.fromListWith S.union $ ([], S.empty) : drop 1 deANFedCands
-    -- ebs expects all keys to contain disjoint sets of bindings
-    candsPerExScope = M.unionWith S.union candsPerExScopeNoRHS $ M.fromListWith S.union (take 1 deANFedCands)
+    candsNoRHS = S.fromList [ e | (vs, e) <- drop 1 deANFedCands, null vs ]
+    candsAll   = S.fromList $ map snd deANFedCands
 
-    deANFedCands = map (second S.singleton . prenexExistentials) $
+    deANFedCands = map prenexExistentials $
       -- We only call 'deANF' if necessary.
       if not (null (getAutoRws ieKnowl cidMb))
          || icExtensionalityFlag ictx
@@ -652,14 +766,14 @@ data EvalEnv = EvalEnv
   { evEnv      :: !SymEnv
   , evElabF    :: ElabFlags
   , evKCtx     :: SMT.Context
-    -- | The current scope of existential variables.
+    -- | The existential variables in scope: those of the hypotheses along the
+    -- path of the trie, and those of the goal at a leaf.
     -- See Note [Existential quantification when unfolding].
-  , evExScope  :: ExScope
-    -- | Equalities where we couldn't evaluate the guards, in a map which
-    -- uses their existential scope as key.
+  , evExVars   :: ExScope
+    -- | Equalities where we couldn't evaluate the guards.
     --
     -- See Note [Existential quantification when unfolding].
-  , evPendingUnfoldings :: M.HashMap ExScope (M.HashMap Expr Expr)
+  , evPendingUnfoldings :: M.HashMap Expr Expr
   , evNewEqualities :: EvEqualities -- ^ Equalities discovered during a traversal of
                                     -- an expression
   , evSMTCache :: M.HashMap Expr Bool -- ^ Whether an expression is valid or its negation
@@ -949,7 +1063,7 @@ evalRESTWithCache cacheRef _ ctx acc rp
 
 evalRESTWithCache cacheRef γ ctx acc rp = do
     mexploredTerms <- gets explored
-    ebs <- gets evExScope
+    ebs <- gets evExVars
     case mexploredTerms of { Nothing -> return acc; Just exploredTerms -> do
       let (exprs, _) = last (path rp)
       se <- liftIO (shouldExploreTerm ebs exploredTerms exprs)
@@ -1167,14 +1281,14 @@ evalApp γ ctx e0 es et
            -- miss redexes. See https://github.com/ucsd-progsys/liquidhaskell/issues/2652
            modify $ \st -> st
              { evPendingUnfoldings =
-                 M.insertWith M.union (evExScope st) (M.singleton (eApps e0 es) e3') (evPendingUnfoldings st)
+                 M.insert (eApps e0 es) e3' (evPendingUnfoldings st)
              }
            return Nothing
          else do
            useFuel f
            modify $ \st -> st
              { evNewEqualities = S.insert (eApps e0 es, e3') (evNewEqualities st)
-             , evPendingUnfoldings = M.adjust (M.delete (eApps e0 es)) (evExScope st) (evPendingUnfoldings st)
+             , evPendingUnfoldings = M.delete (eApps e0 es) (evPendingUnfoldings st)
              }
            return (Just $ eApps e2' es2)
        else return Nothing
@@ -1445,7 +1559,7 @@ data IsUserDataSMeasure = NoUserDataSMeasure | UserDataSMeasure
 knPredsEvalST :: Knowledge -> Expr -> EvalST Bool
 knPredsEvalST γ e = do
     env <- get
-    liftSMT $ knPreds γ (evExScope env) (knLams γ) e
+    liftSMT $ knPreds γ (evExVars env) (knLams γ) e
 
 isValid :: IORef (M.HashMap Expr Bool) -> [(Symbol, Sort)] -> Knowledge -> Expr -> SmtM Bool
 isValid cacheRef bs γ e = do
@@ -1678,7 +1792,7 @@ elaborateExpr :: String -> Expr -> EvalST Expr
 elaborateExpr msg e = do
   let elabSpan = atLoc dummySpan msg
   env <- get
-  let symEnv' = insertsSymEnv (evEnv env) (evExScope env)
+  let symEnv' = insertsSymEnv (evEnv env) (evExVars env)
   ef <- gets evElabF
   pure $ unApply $ elaborate (ElabParam ef elabSpan symEnv') e
 
@@ -1712,33 +1826,46 @@ checkFuel f = do
 --
 --    @exists v0 v1. f v0 v1 || (exists v2. g v2 v1)@
 --
--- 2. We extract the nested existentials to prenex form, and we store the bodies of
---    the existentials in a map with the existential binders as keys
---    ('prenexExistentials' and 'updCtx').
+-- 2. We extract the nested existentials to prenex form ('prenexExistentials'
+--    and 'updCtx'). The binders are accumulated in the variables of the path
+--    in the trie ('icExVars'), and the bodies are added to the candidates.
 --
 --    @exists v0 v1. f v0 v1 || (exists v2. g v2 v1)@
 --
---    produces the map
+--    adds @v0, v1, v2@ to the existential variables and
+--    @f v0 v1 || g v2 v1@ to the candidates.
 --
---    @[v0, v1, v2] -> f v0 v1 || g v2 v1@
---
--- 3. We declare to the SMT solver the existential variables in every scope
+-- 3. We declare to the SMT solver the existential variables
 --    (in 'withAssms').
 --
--- 4. We then look for unfoldings in each of the subexpressions. Whenever
---    we find an unfolding, we record the scope in which it was found.
+-- 4. We then look for unfoldings in each of the candidates. They may mention
+--    any of the existential variables in scope.
 --
---    @[v0, v1, v3] -> (f v0 v1 = v0 < v1) && (g v2 v1 = v2 > v1)@
+--    @(f v0 v1 = v0 < v1) && (g v2 v1 = v2 > v1)@
 --
--- 5. When PLE is finished, we create for every scope an existential
---    quantification whose body contains all the corresponding unfoldings
---    and the original subexpressions in the scope ('reconstructExistentials').
+-- 5. When PLE is finished, the existential variables become bindings in the
+--    environments of the constraints under the node that introduced them
+--    ('NodeBinders'): one binding @v : {true}@ for each variable, and a
+--    binding holding the unfoldings that mention the variables.
 --
---    @exists v0 v1 v0.
---       (f v0 v1 = v0 < v1) && (g v2 v1 = v2 > v1) &&
---       (f v0 v1 || g v2 v1)@
+--    @v0 : {true}, v1 : {true}, v2 : {true},
+--     ple_b : {(f v0 v1 = v0 < v1) && (g v2 v1 = v2 > v1)}@
 --
---    This is the expression that PLE returns.
+--     The old binding containing the existential is copied to make it use the
+--     new bindings instead
+--
+--     @bind_copy : {f v0 v1 || g v2 v1}@
+--
+--    At this point, the old binding might be deleted if it is not needed by
+--    any constraints.
+--
+--    Facts that don't mention existential variables go to the bindings where
+--    they were found, as usual. Fresh names are numbered globally
+--    ('paCounter'), so no two binders share a name. The new variables are
+--    declared to the SMT solver at the end of 'instantiate'.
+--
+-- The existential variables of the goal are in scope only at the leaves.
+-- Unfoldings that mention them are not returned ('icGoalVars').
 
 
 -- | Renames existential variables in the predicates of the given bindings to
@@ -1811,9 +1938,3 @@ prenexExistentials = go
       let (bss, es') = unzip (map go es)
       in (concat bss, POr es')
     go e = ([], e)
-
-
--- | Reconstructs expressions with existentials from a map
--- of existential scopes to their bodies.
-reconstructExistentials :: M.HashMap ExScope (S.HashSet Expr) -> [Expr]
-reconstructExistentials m = [ pExist s (pAndNoDedup $ S.toList es) | (s, es) <- M.toList m, not (null es) ]
