@@ -49,6 +49,7 @@ tests =
       , initialPendingTests
       , lemmaStateTests
       , addCandidateTests
+      , equalityTests
       , newCandidatesTests
       , orderingTests
       , addLemmasTests
@@ -464,3 +465,43 @@ addLemmasTests = testGroup "addLemmas"
     l2 = mk [EApp (EVar "r") x] (EApp (EVar "q") x)
     ops :: OCOps IO Int
     ops = OCOps (\a b -> return (a >= b)) (\a b -> return (max a b)) (\c _ _ -> return c) (const (return True))
+
+equalityTests :: TestTree
+equalityTests = testGroup "addEqualities"
+  [ testCase "a repeated variable matches candidates that become equal" $ do
+      let l = mk [pair x x] (EApp (EVar "r") x)
+      (st, es0, cs) <- addCandidate ops (Candidate (pair a b) Neg 0) (newLemmaState [l])
+      length es0 @?= 0
+      (_, es, _) <- addEqualities ops emptySEnv [(a, b)] (st, [], cs)
+      length es @?= 1
+  , testCase "a candidate matches through an equal expression" $ do
+      let l = mk [f x] (EApp (EVar "q") x)
+      (st, es0, cs) <- addCandidate ops (Candidate (EApp (EVar "g") c) Neg 0) (newLemmaState [l])
+      length es0 @?= 0
+      (_, es, _) <- addEqualities ops emptySEnv [(EApp (EVar "g") c, f a)] (st, [], cs)
+      [ (ilHyps il, ilConcl il) | Emission _ il <- es ] @?= [([f a], EApp (EVar "q") a)]
+  , testCase "instances equal modulo the graph are emitted once" $ do
+      let l = mk [p x] (EApp (EVar "q") x)
+          three = ECon (I 3)
+      (st1, _, _) <- addCandidate ops (Candidate (p a) Neg 0) (newLemmaState [l])
+      (st2, es2, cs2) <- addCandidate ops (Candidate (p b) Neg 0) st1
+      (st3, es3, cs3) <- addEqualities ops emptySEnv [(a, three)] (st2, [], cs2)
+      (_, es4, _) <- addEqualities ops emptySEnv [(b, three)] (st3, [], cs3)
+      length es2 @?= 1
+      [ ilConcl il | Emission _ il <- es3 ] @?= [EApp (EVar "q") three]
+      length es4 @?= 0
+  , testCase "without equalities the behaviour is syntactic" $ do
+      let l = mk [pair x x] (EApp (EVar "r") x)
+      (_, es, _) <- addCandidate ops (Candidate (pair a b) Neg 0) (newLemmaState [l])
+      length es @?= 0
+  ]
+  where
+    a = EVar "a"
+    b = EVar "b"
+    c = EVar "c"
+    pair u v = EApp (EApp (EVar "pair") u) v
+    mk hs concl = case lemmaFromExpr [("x", intSort)] (foldr PImp concl hs) of
+      Right [l] -> l
+      _         -> error "lemma"
+    ops :: OCOps IO Int
+    ops = OCOps (\u v -> return (u >= v)) (\u v -> return (max u v)) (\k _ _ -> return k) (const (return True))

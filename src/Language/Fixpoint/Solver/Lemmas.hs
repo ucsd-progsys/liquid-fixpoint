@@ -161,6 +161,7 @@
 --
 module Language.Fixpoint.Solver.Lemmas
   ( addLemmas
+  , addEqualities
   , addOne
   , lemmaFromExpr
   , newLemmaState
@@ -205,6 +206,8 @@ module Language.Fixpoint.Solver.Lemmas
   , uncoveredVars
   ) where
 
+import qualified Language.Fixpoint.Solver.EGraph as EG
+import           Language.Fixpoint.Solver.EMatch (ematchSubst)
 import           Language.Fixpoint.Solver.Polarity (Polarity(..))
 import           Language.Fixpoint.Solver.Rewrite (matchPartial, subExprsPol)
 import           Language.Fixpoint.SortCheck (checkSortExpr, exprSortMaybe, unifyFast)
@@ -452,6 +455,20 @@ headKey vs e0 = case dropECst e0 of
       | otherwise   = HKApp f n
     appKey _ _ = HKOther
 
+-- | The head keys of the nodes of a class, looking through casts.
+classHeadKeys :: EG.EGraph -> EG.ClassId -> [HeadKey]
+classHeadKeys g = go []
+  where
+    go seen c
+      | r `elem` seen = []
+      | otherwise = concat
+          [ case h of
+              EG.HCst _ -> concatMap (go (r : seen)) cs
+              _         -> maybe [] (: []) (headKey [] (EG.mkExpr h (map (const (EVar (symbol ("_" :: String)))) cs)))
+          | EG.ENode h cs <- EG.classNodes r g
+          ]
+      where r = EG.find c g
+
 -- | The operations on ordering constraints needed to compute the constraints
 -- of lemmas and to merge those of pending and instantiated lemmas. They are
 -- monadic because @rest-rewrite@'s are.
@@ -529,6 +546,11 @@ data LemmaState oc = LemmaState
   , lsDerived      :: S.HashSet Expr
       -- ^ the candidates offered by instantiated lemmas, or unfoldings of
       -- them; only these carry meaningful ordering constraints
+  , lsEGraph       :: EG.EGraph
+      -- ^ the candidates seen, merged by the equalities given to
+      -- 'addEqualities'. Components are matched against the classes of the
+      -- graph, so a candidate matches through any expression known to be
+      -- equal to it.
   }
 
 unmatchedComponents :: PendingLemma oc -> [(Component, Polarity)]
@@ -541,7 +563,7 @@ unmatchedComponents pl =
 newLemmaState :: [Lemma] -> LemmaState oc
 newLemmaState ls = L.foldl' add st0 [ PendingLemma l (Su mempty) [] | l <- ls ]
   where
-    st0 = LemmaState ls mempty mempty mempty mempty mempty 0 mempty mempty
+    st0 = LemmaState ls mempty mempty mempty mempty mempty 0 mempty mempty EG.empty
     add st pl = indexPending (normalizePending pl) st
 
 -- | Adds lemmas to a state that was built for fewer lemmas, giving each new
@@ -674,12 +696,29 @@ addOne ops env cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
   Nothing -> return acc0
   Just hk -> do
     (_, st1) <- recordInfo ops (cdExpr cand, cdPol cand) (cdOC cand) st0
-    foldM (\acc (pl, c) -> extend pl c acc) (st1, es0, cs0) (pendingFor hk (cdPol cand) st1)
+    let st2 = st1 { lsEGraph = snd (EG.addExpr (cdExpr cand) (lsEGraph st1)) }
+        g2 = lsEGraph st2
+        -- a candidate can match through any member of its class
+        hks = case EG.lookupExpr (cdExpr cand) g2 of
+          Just c | EG.hasMerges g2 -> L.nub (hk : classHeadKeys g2 c)
+          _ -> [hk]
+        pls = L.nubBy (\(p, c) (p', c') -> (pendingKey p, cmpPath c) == (pendingKey p', cmpPath c'))
+                [ x | k <- hks, x <- pendingFor k (cdPol cand) st2 ]
+    foldM (\acc (pl, c) -> extend pl c acc) (st2, es0, cs0) pls
   where
-    extend pl comp acc@(st, es, cs) =
-      case matchPartial (map fst (lemVars (plLemma pl))) (plSubst pl) (cmpExpr comp) (cdExpr cand) of
-        Nothing -> return acc
-        Just su -> do
+    extend pl comp acc@(st, _, _) =
+      foldM (\a su -> extendWith pl comp su a) acc (matches st pl comp)
+
+    matches st pl comp =
+      let g = lsEGraph st
+          vs = map fst (lemVars (plLemma pl))
+          syntactic = maybe [] (: []) (matchPartial vs (plSubst pl) (cmpExpr comp) (cdExpr cand))
+          modulo = case EG.lookupExpr (cdExpr cand) g of
+            Just c | EG.hasMerges g -> ematchSubst vs (plSubst pl) (cmpExpr comp) c g
+            _ -> []
+      in if EG.hasMerges g then L.nub (map (normalizeSubst g) (syntactic ++ modulo)) else syntactic
+
+    extendWith pl comp su acc@(st, es, cs) = do
           let pl' = normalizePending pl { plSubst = su, plMatched = (comp, cand) : plMatched pl }
           case mkInstLemma pl' of
             Just (k, il) -> do
@@ -699,6 +738,32 @@ addOne ops env cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
                 foldM (\a (c, req) ->
                          if admits req (cdPol cand) then extend cur c a else return a)
                       (st', es, cs) (unmatchedComponents cur)
+
+-- | Replaces the expressions of a substitution by the preferred member of
+-- their classes, so that instances that differ only by equal expressions
+-- are recognized as the same.
+normalizeSubst :: EG.EGraph -> Subst -> Subst
+normalizeSubst g (Su m) = Su (M.map (\e -> maybe e ex (EG.lookupExpr e g)) m)
+  where ex = EG.extractor g
+
+-- | Merges the equalities in the graph of the state, and matches again the
+-- candidates that could have new matches: those with a subexpression in a
+-- class that grew.
+--
+-- The candidates are the ones recorded in the state with their ordering
+-- constraints. The new matches are registered and emitted as in 'addOne'.
+addEqualities
+  :: Monad m => OCOps m oc -> SEnv Sort -> [(Expr, Expr)] -> Added oc -> m (Added oc)
+addEqualities ops env eqs (st0, es0, cs0) = do
+  let g1 = L.foldl' (\g (a, b) -> EG.assertEqual a b g) (lsEGraph st0) eqs
+      (dirty, g2) = EG.takeDirty g1
+      st1 = st0 { lsEGraph = g2 }
+      affected =
+        [ Candidate e pol oc
+        | ((e, pol), oc) <- M.toList (lsCandInfo st1)
+        , any (`IS.member` dirty) (EG.subtermClasses e g2)
+        ]
+  foldM (flip (addOne ops env)) (st1, es0, cs0) affected
 
 -- | Checks if the instantiated variables of a lemma are well sorted.
 --
