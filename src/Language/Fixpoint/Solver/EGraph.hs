@@ -42,6 +42,9 @@ module Language.Fixpoint.Solver.EGraph
   , nodesWithHead
   , classNodes
   , classIds
+  , hasMerges
+  , takeDirty
+  , subtermClasses
   , classMembers
   , classMembersN
   , extractor
@@ -102,10 +105,11 @@ data EGraph = EGraph
   , egHeads   :: !(Map Head IntSet)       -- ^ Classes created with a node of each head
   , egNext    :: !Int
   , egPending :: ![ClassId]               -- ^ Merged classes whose parents need repair
+  , egDirty   :: !IntSet                  -- ^ Classes created by merges since the last 'takeDirty'
   }
 
 empty :: EGraph
-empty = EGraph Map.empty IM.empty IM.empty Map.empty 0 []
+empty = EGraph Map.empty IM.empty IM.empty Map.empty 0 [] IS.empty
 
 numClasses :: EGraph -> Int
 numClasses = IM.size . egClasses
@@ -207,6 +211,7 @@ merge a b g
       in g { egUF = IM.insert small big (egUF g)
            , egClasses = IM.insert big merged (IM.delete small (egClasses g))
            , egPending = big : egPending g
+           , egDirty = IS.insert big (egDirty g)
            }
   where
     ra = find a g
@@ -324,6 +329,21 @@ classMembersN n c g = take n $ L.nub $ ex c : go maxDepth c
              | ENode h cs <- classNodes k g
              , args <- mapM (go (d - 1)) cs
              ]
+
+-- | Whether any merge has happened. Without merges, every class has a single
+-- node and matching modulo the graph is plain syntactic matching.
+hasMerges :: EGraph -> Bool
+hasMerges = not . IM.null . egUF
+
+-- | The classes that grew by a merge since the last call, as current
+-- representatives, and the graph with the record cleared.
+takeDirty :: EGraph -> (IntSet, EGraph)
+takeDirty g = (IS.map (`find` g) (egDirty g), g { egDirty = IS.empty })
+
+-- | The classes of an expression and of its subexpressions that are in the
+-- graph.
+subtermClasses :: Expr -> EGraph -> [ClassId]
+subtermClasses e g = maybe id (:) (lookupExpr e g) (concatMap (`subtermClasses` g) (snd (decompose e)))
 
 -- | The representatives of all the classes.
 classIds :: EGraph -> [ClassId]
