@@ -1,0 +1,47 @@
+fixpoint "--rewrite"
+fixpoint "--eliminate=all"
+
+// Tests PLE with two hypotheses on the same path, each with its own existential.
+//
+// $k1 := exists z. v = f z and $k2 := exists w. v = g w. Both existentials
+// are hoisted into the environment of the last constraint, with different
+// names. The goal needs both unfoldings: a + b = f z + g w = 5 + 7 = 12.
+// (neg: the goal a + b = 13 does not follow.)
+
+constant f : (func(0, [int; int]))
+constant g : (func(0, [int; int]))
+define f(x : int) : int = { if (x > 0) then 5 else 6 }
+define g(x : int) : int = { if (x > 0) then 7 else 8 }
+
+expand [2 : True]
+
+bind 0 z : {v : int | v > 0}
+bind 1 w : {v : int | v > 0}
+bind 2 a : {v : int | $k1[v := v]}
+bind 3 b : {v : int | $k2[v := v]}
+
+wf:
+  env []
+  reft {v : int | $k1}
+
+wf:
+  env []
+  reft {v : int | $k2}
+
+constraint:
+  env [0]
+  lhs {v : int | v = f z}
+  rhs {v : int | $k1}
+  id 1 tag []
+
+constraint:
+  env [1]
+  lhs {v : int | v = g w}
+  rhs {v : int | $k2}
+  id 3 tag []
+
+constraint:
+  env [2; 3]
+  lhs {v : int | true}
+  rhs {v : int | a + b = 12}
+  id 2 tag []
