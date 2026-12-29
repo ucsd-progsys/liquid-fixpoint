@@ -11,6 +11,7 @@ import qualified InterpretTests
 import qualified UndoANFTests
 import qualified LemmaTests
 import qualified EGraphTests
+import qualified EMatchTests
 import Test.Tasty
 
 main :: IO ()
@@ -24,4 +25,5 @@ main = defaultMain $ testGroup "Tests"
   , UndoANFTests.tests
   , LemmaTests.tests
   , EGraphTests.tests
+  , EMatchTests.tests
   ]
