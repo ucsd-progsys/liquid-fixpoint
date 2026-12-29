@@ -99,7 +99,7 @@ instantiate cfg scope fi' mSol subcIds = do
         sEnv'  = insertsSymEnv sEnv exVars
     modify $ \c -> c { SMT.ctxSymEnv = insertsSymEnv (SMT.ctxSymEnv c) exVars }
     SMT.smtDecls $ elaborate (ElabParam (solverFlags cfg) "instantiate: existentials" sEnv') exVars
-    liftIO $ savePLEEqualities cfg info sEnv res
+    liftIO $ savePLEEqualities cfg info sEnv' res nbs
     let info' = resSInfo cfg sEnv' info checked res nbs                     -- 3. STRENGTHEN SInfo using InstRes
     return fi' { bs = bs info', cm = cm info' }
   where
@@ -112,8 +112,11 @@ instantiate cfg scope fi' mSol subcIds = do
     info = normalize fi'
     checked = Mb.fromMaybe (M.keys (cm info)) subcIds
 
-savePLEEqualities :: Config -> SInfo a -> SymEnv -> InstRes -> IO ()
-savePLEEqualities cfg info sEnv res = when (save cfg) $ do
+-- | Saves the equalities found for each constraint. This includes the
+-- equalities about hoisted existential variables, which live in the body
+-- binders in @nbs@ rather than in 'InstRes'.
+savePLEEqualities :: Config -> SInfo a -> SymEnv -> InstRes -> [NodeBinders b] -> IO ()
+savePLEEqualities cfg info sEnv res nbs = when (save cfg) $ do
     let fq   = queryFile Files.Fq cfg ++ ".ple"
     putStrLn $ "\nSaving PLE equalities: "   ++ fq ++ "\n"
     Misc.ensurePath fq
@@ -123,10 +126,11 @@ savePLEEqualities cfg info sEnv res = when (save cfg) $ do
       map renderConstraintRewrite constraint_equalities
   where
     equalitiesPerConstraint (cid, c) =
-      (cid, L.sort [ e | i <- elemsIBindEnv (senv c)
+      (cid, L.sort ([ e | i <- elemsIBindEnv (senv c)
                        , (e, cs) <- M.lookupDefault [] i res
                        , cid `S.member` cs
-                       ])
+                       ] ++
+                       [ nbBody nb | nb <- nbs, cid `L.elem` nbCids nb ]))
     elabParam = ElabParam (solverFlags cfg) "savePLEEqualities" sEnv
     renderConstraintRewrite (cid, eqs) =
       "constraint id" <+> text (show cid ++ ":")
