@@ -44,6 +44,7 @@ sanitize :: (Show a) => Config -> F.SInfo a -> SanitizeM (F.SInfo a)
 --------------------------------------------------------------------------------
 sanitize cfg =       banIrregularData
          >=> Misc.fM dropFuncSortedShadowedBinders
+         >=>         banDuplicateBinders
          >=> Misc.fM sanitizeWfC
          >=> Misc.fM replaceDeadKvars
          >=> Misc.fM (dropDeadSubsts . restrictKVarDomain cfg)
@@ -333,6 +334,24 @@ banQualifFreeVars cfg fi = Misc.applyNonNull (Right fi) (Left . badQuals) bads
 badQuals     :: Misc.ListNE (F.Qualifier, S.HashSet F.Symbol) -> E.Error
 badQuals bqs = E.catErrors [ E.errFreeVarInQual q xs | (q, xs) <- bqs]
 
+
+--------------------------------------------------------------------------------
+-- | check that no environment binds the same name twice
+--------------------------------------------------------------------------------
+banDuplicateBinders :: F.SInfo a -> SanitizeM (F.SInfo a)
+--------------------------------------------------------------------------------
+banDuplicateBinders fi = Misc.applyNonNull (Right fi) (Left . E.catErrors . map dupErr) bads
+  where
+    names      = M.fromList [ (i, x) | (i, (x, _, _)) <- F.bindEnvToList (F.bs fi) ]
+    envs       = [ ("constraint" <+> pprint i, F._cenv c) | (i, c) <- M.toList (F.cm fi) ]
+              ++ [ ("wf constraint of" <+> pprint k, F.wenv w) | (k, w) <- M.toList (F.ws fi) ]
+    bads       = [ (who, x, is) | (who, env) <- envs
+                                , (x, is) <- M.toList (dups env) ]
+    dups env   = M.filter ((> 1) . length)
+                   (Misc.group [ (x, i) | i <- F.elemsIBindEnv env, Just x <- [M.lookup i names] ])
+    dupErr (who, x, is) = E.err E.dummySpan $ vcat
+      [ "Duplicate binders for" <+> pprint x <+> "in the environment of" <+> who
+      , nest 4 ("binder ids:" <+> pprint is) ]
 
 --------------------------------------------------------------------------------
 -- | check that each constraint has RHS of form [k1,...,kn] or [p]
