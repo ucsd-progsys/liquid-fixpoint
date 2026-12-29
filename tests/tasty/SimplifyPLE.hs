@@ -45,5 +45,7 @@ simplify' = PLE.simplify emptyKnowledge emptyICtx
           icFreshExistentialCounter = 0,
           icInitialLHSs = mempty,
           icExVars = [],
-          icGoalVars = []
+          icGoalVars = [],
+          icNodeVars = [],
+          icNodeBodies = []
         }
