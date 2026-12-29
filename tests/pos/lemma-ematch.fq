@@ -1,0 +1,18 @@
+// The hypothesis of the lemma, p (g x), only matches the candidate p (f a)
+// through the equality f a = g b of the environment, which gives x := b.
+fixpoint "--rewrite"
+constant p : (func(0, [int; bool]))
+constant f : (func(0, [int; int]))
+constant g : (func(0, [int; int]))
+constant t : int
+autorewrite 1 {x : int | p (g x)} = { t = 0 }
+expand [1 : True]
+rewrite [1 : 1]
+bind 0 a : {v : int | true}
+bind 1 b : {v : int | true}
+bind 2 c : {v : int | p (f a) && f a = g b}
+constraint:
+  env [0; 1; 2]
+  lhs {v : int | true}
+  rhs {v : int | t = 0}
+  id 1 tag []
