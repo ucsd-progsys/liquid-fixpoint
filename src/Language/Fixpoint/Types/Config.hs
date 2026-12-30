@@ -103,6 +103,8 @@ data Config = Config
   , checkCstr        :: [Integer]      -- ^ Only check these specific constraints
   , extensionality   :: Bool           -- ^ Enable extensional interpretation of function equality
   , rwTermination    :: Bool        -- ^ Enable termination checking for rewriting
+  , lemmaMaxNodes    :: Int         -- ^ Maximum number of expressions in the e-graph of lemma instantiation
+  , lemmaMaxMatches  :: Int         -- ^ Maximum number of matches modulo equalities of a candidate against a lemma component
   , stdin               :: Bool        -- ^ Read input query from stdin
   , json                :: Bool        -- ^ Render output in JSON format
   , fuel                :: Maybe Int   -- ^ Maximum PLE "fuel" (unfold depth) (default=infinite)
@@ -255,6 +257,8 @@ defConfig = Config
   , checkCstr          = []
   , extensionality     = False
   , rwTermination      = False
+  , lemmaMaxNodes      = 10000
+  , lemmaMaxMatches    = 100
   , stdin              = False
   , json               = False
   , fuel               = Nothing
@@ -375,6 +379,10 @@ fxOptions =
       "Allow extensional interpretation of function equality"
   , opt0 "rw-termination"          (\c -> c { rwTermination  = True })
       "Enable rewrite divergence checker"
+  , Option [] ["lemma-max-nodes"]  (ReqArg (\s -> FxMod $ \c -> c { lemmaMaxNodes = read s }) "N")
+      "(numeric) Maximum number of expressions in the e-graph used to instantiate lemmas"
+  , Option [] ["lemma-max-matches"] (ReqArg (\s -> FxMod $ \c -> c { lemmaMaxMatches = read s }) "N")
+      "(numeric) Maximum number of matches modulo equalities per candidate and lemma component"
   , opt0 "stdin"                   (\c -> c { stdin          = True })
       "Read input query from stdin"
   , opt0 "json"                    (\c -> c { json           = True })

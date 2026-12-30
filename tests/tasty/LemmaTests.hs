@@ -430,9 +430,40 @@ orderingTests = testGroup "ordering constraints"
       (st1, _, _) <- addCandidate fuel c (newLemmaState [lemma1])
       (_, es, cs) <- addCandidate fuel c st1
       (length es, length cs) @?= (0, 0)
+  , testCase "merging classes offers the lemma consequences with the constraints of the candidate that matched" $ do
+      let l2 = case lemmaFromExpr [("y", intSort)] (PImp (q y) (EApp (EVar "u") y)) of
+                 Right [l] -> l
+                 _         -> error "lemma"
+          u e = EApp (EVar "u") e
+          feed st c = do (st', _, cs') <- addCandidate fuel c st
+                         return (st', cs')
+      (st1, _) <- feed (newLemmaState [lemma1, l2]) (Candidate (p ea) Neg 1)
+      (st2, cs2) <- feed st1 (Candidate (p eb) Neg 4)
+      [ cdOC c | c <- cs2, cdExpr c == u eb ] @?= [2]
+      [ cdOC c | c <- cs2, cdExpr c == u ea ] @?= []
+      (_, _, cs3) <- addEqualities fuel emptySEnv [(q ea, q eb)] (st2, [], [])
+      [ cdOC c | c <- cs3, cdExpr c == u ea ] @?= [2]
+  , testCase "past the node limit equalities are ignored and the limit is reported" $ do
+      let l = lemma [q x] (EApp (EVar "u") x)
+      (st, _, cs) <- addCandidate fuel (Candidate (q ea) Neg 0) (withLimits (Limits 0 10) (newLemmaState [l]))
+      (st', es, _) <- addEqualities fuel emptySEnv [(ea, eb)] (st, [], cs)
+      (lsLimitHit st', length es) @?= (True, 0)
+  , testCase "the number of matches modulo equalities is bounded" $ do
+      let l = lemma [q x] (EApp (EVar "u") x)
+          cs = [EVar "c1", EVar "c2", EVar "c3", EVar "c4"]
+          run lim = do
+            (st, _, cs0) <- foldM (\(s, e, k) c -> do (s', e', k') <- addCandidate fuel (Candidate (q c) Neg 0) s
+                                                      return (s', e ++ e', k ++ k'))
+                                  (withLimits lim (newLemmaState [l]), [], []) cs
+            addEqualities fuel emptySEnv [(q (EVar "c1"), q c) | c <- drop 1 cs] (st, [], cs0)
+      (st1, _, _) <- run (Limits 10000 100)
+      (st2, _, _) <- run (Limits 10000 1)
+      (lsLimitHit st1, lsLimitHit st2) @?= (False, True)
   ]
   where
     q e = EApp (EVar "q") e
+    ea = EVar "a"
+    eb = EVar "b"
     lemma hs c = case lemmaFromExpr vs (foldr PImp c hs) of
       Right [l] -> l
       _         -> error "lemma"

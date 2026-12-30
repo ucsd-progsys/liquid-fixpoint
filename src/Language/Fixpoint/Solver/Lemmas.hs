@@ -165,6 +165,9 @@ module Language.Fixpoint.Solver.Lemmas
   , addOne
   , lemmaFromExpr
   , newLemmaState
+  , Limits(..)
+  , defaultLimits
+  , withLimits
   , recordInfo
   , Polarity(..)
   , Candidate(..)
@@ -551,7 +554,24 @@ data LemmaState oc = LemmaState
       -- 'addEqualities'. Components are matched against the classes of the
       -- graph, so a candidate matches through any expression known to be
       -- equal to it.
+  , lsLimits       :: Limits
+  , lsLimitHit     :: Bool
+      -- ^ whether a limit stopped the engine from using the e-graph; the
+      -- caller can report it
   }
+
+-- | Bounds on the use of the e-graph, to protect against blowups when many
+-- equalities are known. Reaching them only costs completeness.
+data Limits = Limits
+  { maxGraphNodes   :: Int  -- ^ expressions in the e-graph
+  , maxMatchesPerCand :: Int  -- ^ matches modulo equalities of a candidate against a component
+  } deriving (Eq, Show)
+
+defaultLimits :: Limits
+defaultLimits = Limits { maxGraphNodes = 10000, maxMatchesPerCand = 100 }
+
+withLimits :: Limits -> LemmaState oc -> LemmaState oc
+withLimits l st = st { lsLimits = l }
 
 unmatchedComponents :: PendingLemma oc -> [(Component, Polarity)]
 unmatchedComponents pl =
@@ -563,7 +583,7 @@ unmatchedComponents pl =
 newLemmaState :: [Lemma] -> LemmaState oc
 newLemmaState ls = L.foldl' add st0 [ PendingLemma l (Su mempty) [] | l <- ls ]
   where
-    st0 = LemmaState ls mempty mempty mempty mempty mempty 0 mempty mempty EG.empty
+    st0 = LemmaState ls mempty mempty mempty mempty mempty 0 mempty mempty EG.empty defaultLimits False
     add st pl = indexPending (normalizePending pl) st
 
 -- | Adds lemmas to a state that was built for fewer lemmas, giving each new
@@ -696,7 +716,11 @@ addOne ops env cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
   Nothing -> return acc0
   Just hk -> do
     (_, st1) <- recordInfo ops (cdExpr cand, cdPol cand) (cdOC cand) st0
-    let st2 = st1 { lsEGraph = snd (EG.addExpr (cdExpr cand) (lsEGraph st1)) }
+    let graphFull = EG.graphSize (lsEGraph st1) >= maxGraphNodes (lsLimits st1)
+        -- past the limit the graph stops growing and candidates that it
+        -- doesn't know are matched syntactically only
+        st2 | graphFull = st1 { lsLimitHit = True }
+            | otherwise = st1 { lsEGraph = snd (EG.addExpr (cdExpr cand) (lsEGraph st1)) }
         g2 = lsEGraph st2
         -- a candidate can match through any member of its class
         hks = case EG.lookupExpr (cdExpr cand) g2 of
@@ -706,9 +730,15 @@ addOne ops env cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
                 [ x | k <- hks, x <- pendingFor k (cdPol cand) st2 ]
     foldM (\acc (pl, c) -> extend pl c acc) (st2, es0, cs0) pls
   where
-    extend pl comp acc@(st, _, _) =
-      foldM (\a su -> extendWith pl comp su a) acc (matches st pl comp)
+    extend pl comp (st, es, cs) = do
+      let (ms, hit) = matches st pl comp
+          st' = if hit then st { lsLimitHit = True } else st
+      foldM (\a su -> extendWith pl comp su a) (st', es, cs) ms
 
+    -- The matches, and whether the bound on those that only exist modulo the
+    -- graph was hit. The candidate keeps its own ordering constraints, even
+    -- when it matches through its class: combining the constraints of equal
+    -- expressions would loosen REST's termination check.
     matches st pl comp =
       let g = lsEGraph st
           vs = map fst (lemVars (plLemma pl))
@@ -716,7 +746,13 @@ addOne ops env cand acc0@(st0, es0, cs0) = case headKey [] (cdExpr cand) of
           modulo = case EG.lookupExpr (cdExpr cand) g of
             Just c | EG.hasMerges g -> ematchSubst vs (plSubst pl) (cmpExpr comp) c g
             _ -> []
-      in if EG.hasMerges g then L.nub (map (normalizeSubst g) (syntactic ++ modulo)) else syntactic
+          limit = maxMatchesPerCand (lsLimits st)
+          viaGraph = [ s | s <- L.nub (map (normalizeSubst g) modulo)
+                         , s `notElem` map (normalizeSubst g) syntactic ]
+      in if EG.hasMerges g
+           then ( L.nub (map (normalizeSubst g) syntactic) ++ take limit viaGraph
+                , length viaGraph > limit )
+           else (syntactic, False)
 
     extendWith pl comp su acc@(st, es, cs) = do
           let pl' = normalizePending pl { plSubst = su, plMatched = (comp, cand) : plMatched pl }
@@ -754,16 +790,19 @@ normalizeSubst g (Su m) = Su (M.map (\e -> maybe e ex (EG.lookupExpr e g)) m)
 -- constraints. The new matches are registered and emitted as in 'addOne'.
 addEqualities
   :: Monad m => OCOps m oc -> SEnv Sort -> [(Expr, Expr)] -> Added oc -> m (Added oc)
-addEqualities ops env eqs (st0, es0, cs0) = do
-  let g1 = L.foldl' (\g (a, b) -> EG.assertEqual a b g) (lsEGraph st0) eqs
-      (dirty, g2) = EG.takeDirty g1
-      st1 = st0 { lsEGraph = g2 }
-      affected =
-        [ Candidate e pol oc
-        | ((e, pol), oc) <- M.toList (lsCandInfo st1)
-        , any (`IS.member` dirty) (EG.subtermClasses e g2)
-        ]
-  foldM (flip (addOne ops env)) (st1, es0, cs0) affected
+addEqualities ops env eqs (st0, es0, cs0)
+  | EG.graphSize (lsEGraph st0) >= maxGraphNodes (lsLimits st0) =
+      return (st0 { lsLimitHit = True }, es0, cs0)
+  | otherwise = do
+      let g1 = L.foldl' (\g (a, b) -> EG.assertEqual a b g) (lsEGraph st0) eqs
+          (dirty, g2) = EG.takeDirty g1
+          st1 = st0 { lsEGraph = g2 }
+          affected =
+            [ Candidate e pol oc
+            | ((e, pol), oc) <- M.toList (lsCandInfo st1)
+            , any (`IS.member` dirty) (EG.subtermClasses e g2)
+            ]
+      foldM (flip (addOne ops env)) (st1, es0, cs0) affected
 
 -- | Checks if the instantiated variables of a lemma are well sorted.
 --

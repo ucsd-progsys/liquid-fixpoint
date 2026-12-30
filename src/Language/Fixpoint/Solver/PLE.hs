@@ -534,7 +534,8 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
           let ops = lemmaOCOps ocA
               top0 = OC.top ocA
           let stOld = Mb.fromMaybe (Lemmas.newLemmaState lemmas) (icLemmaSts ictx)
-              st0 = Lemmas.addLemmas lemmas stOld
+              limits = Lemmas.Limits (lemmaMaxNodes cfg) (lemmaMaxMatches cfg)
+              st0 = Lemmas.withLimits limits (Lemmas.addLemmas lemmas stOld)
               -- Candidates already fed with the same or weaker constraints
               -- have been matched against all the lemmas in the state. They
               -- only need to be fed again if there are new lemmas.
@@ -553,6 +554,8 @@ evalCandsLoop cfg ictx0 γ = modify (\st -> st { evRetry = mempty }) >> go ictx0
           acc0 <- if null (icPendEqs ictx) then return (st0, [], [])
                   else Lemmas.addEqualities ops sorts (icPendEqs ictx) (st0, [], [])
           (st, es, cs) <- foldM feedTop acc0 (M.toList (icCands ictx))
+          when (Lemmas.lsLimitHit st && not (Lemmas.lsLimitHit stOld)) $
+            liftIO $ Misc.writeLoud "PLE: lemma e-graph limits reached; matching modulo equalities is incomplete (see --lemma-max-nodes, --lemma-max-matches)"
           let fs = S.fromList [ emittedFormula il | Lemmas.Emission _ il <- es ]
               new = M.fromListWith (<>) [ (Lemmas.cdExpr c, Lemmas.cdPol c) | c <- cs ]
               eqs = S.fromList [ InstEq l r (Lemmas.ilHyps il) | Lemmas.Emission _ il <- es, Just (l, r) <- [Lemmas.ilEq il] ]
