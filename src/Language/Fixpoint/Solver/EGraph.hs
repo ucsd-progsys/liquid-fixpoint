@@ -50,6 +50,7 @@ module Language.Fixpoint.Solver.EGraph
   , extractor
   , numClasses
   , numNodes
+  , graphSize
   , decompose
   , mkExpr
   ) where
@@ -114,6 +115,11 @@ empty = EGraph Map.empty IM.empty IM.empty Map.empty 0 [] IS.empty
 
 numClasses :: EGraph -> Int
 numClasses = IM.size . egClasses
+
+-- | The number of expressions added to the graph, counted without merging
+-- equal nodes. Constant time, unlike 'numNodes'.
+graphSize :: EGraph -> Int
+graphSize = Map.size . egNodes
 
 -- | The number of distinct (canonical) nodes.
 numNodes :: EGraph -> Int
