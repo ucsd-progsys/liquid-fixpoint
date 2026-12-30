@@ -66,9 +66,18 @@ tests =
           """
         }
 
+    , SimplificationTest
+        { name = "duplicates and trivial equalities after substitution"
+        , expected = """
+            exists [y : int] . P C y && Q y
+          """
+        , input = """
+            exists [x : int, y : int] . x == C && P x y && P C y && Q y && y == y
+          """
+        }
+
     , largeSimplificationTest
     ]
-
 data SimplificationTest = SimplificationTest
   { input :: String
   , expected :: String

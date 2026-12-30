@@ -613,12 +613,23 @@ simplifyKVar s0 = F.conj . dedupByAlphaEq s0 . floatPExistConjuncts s0 . go s0
              in map snd (xs ++ drop 1 ys)
           su = F.mkSubst esvElim
           esvKeepExpr = F.conj esvKeep
-          e' = F.substr (S.fromList (map fst bs) `S.union` s) su esvKeepExpr
+          e' = dedupConjuncts $ F.substr (S.fromList (map fst bs) `S.union` s) su esvKeepExpr
           bs' = filter ((`S.member` F.exprSymbolsSet e') . fst) bs
           e'' = F.pExist bs' e'
        in
           if null esvElim then e'' else elimExistentialBinds s e''
     elimExistentialBinds _ e = e
+
+    -- | Substitutions produce repeated conjuncts and trivial equalities like
+    -- @e == e@.
+    dedupConjuncts :: F.Expr -> F.Expr
+    dedupConjuncts = F.conj . List.nub . filter (not . isTrivialEq) . F.conjuncts
+      where
+        isTrivialEq (F.PAtom brel e0 e1) = isEq brel && e0 == e1
+        isTrivialEq _ = False
+        isEq F.Eq = True
+        isEq F.Ueq = True
+        isEq _ = False
 
     -- | Float out conjuncts from an existential expression that does not
     -- depend on the existentially bound variables.

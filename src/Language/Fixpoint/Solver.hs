@@ -342,5 +342,5 @@ simplifyResult cfg scope res =
       , resNonCutsSolution = HashMap.map (fmap simplifyKVar') (resNonCutsSolution res)
       }
   where
-    simplifyKVar' e = unElab' $ Sol.simplifyKVar scope e
+    simplifyKVar' e = Sol.simplifyKVar scope $ unElab' e
     unElab'       = if sortedSolution cfg then id else unElab
