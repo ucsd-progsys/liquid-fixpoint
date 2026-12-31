@@ -226,6 +226,8 @@ test-suite tasty
   type:             exitcode-stdio-1.0
   main-is:          Main.hs
   other-modules:    Arbitrary
+                    CoDataTests
+                    CompatTests
                     InterpretTests
                     ParserTests
                     ShareMapReference
@@ -245,9 +247,13 @@ test-suite tasty
   hs-source-dirs:   tests/tasty
   ghc-options:      -threaded
   build-depends:    base            >= 4.9.1.0 && < 5
+                  , bytestring
                   , containers
+                  , directory
                   , hashable
                   , liquid-fixpoint
+                  , mtl
+                  , store
                   , tasty           >= 0.10
                   , tasty-hunit     >= 0.9
                   , tasty-quickcheck

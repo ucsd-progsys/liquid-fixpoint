@@ -22,7 +22,10 @@ module Language.Fixpoint.Types.Theories (
     , SmtSort (..)
     , FuncSort
     , sortSmtSort
+    , sortSmtSortWithCoData
+    , applySmtSortWithCoData
     , isIntSmtSort
+    , isIntSmtSortWithCoData
 
     , mergeTopAppls
     , pushAppls
@@ -31,8 +34,12 @@ module Language.Fixpoint.Types.Theories (
 
     -- * Symbol Environments
     , SymEnv (..)
+    , SymEnvWithCoData (..)
     , SymM
+    , SymCoM
     , symEnv
+    , symEnvWithCoData
+    , liftSymEnv
     , symEnvSort
     , symEnvTheory
     , insertSymEnv
@@ -40,7 +47,10 @@ module Language.Fixpoint.Types.Theories (
     , insertsSymEnv
     , deletesSymEnv
     , symbolAtName
+    , symbolAtNameWithCoData
     , symbolAtSortIndex
+    , ffuncSort
+    , ffuncSortWithCoData
 
     -- * Coercing sorts in environments
     , TheorySymbols(..)
@@ -135,6 +145,17 @@ data SymEnv = SymEnv
   }
   deriving (Eq, Show, Data, Typeable, Generic)
 
+-- | Codata-aware extension of 'SymEnv'. Keeps the original 'SymEnv' type and
+--   its 'S.Store' representation completely unchanged for existing LF clients.
+data SymEnvWithCoData = SymEnvWithCoData
+  { baseSymEnv :: !SymEnv
+  , seCoData   :: !(SEnv CoDataDecl)
+  }
+  deriving (Eq, Show, Data, Typeable, Generic)
+
+liftSymEnv :: SymEnv -> SymEnvWithCoData
+liftSymEnv env = SymEnvWithCoData env emptySEnv
+
 {- type FuncSort = {v:Sort | isFFunc v} @-}
 type FuncSort = (SmtSort, SmtSort)
 
@@ -145,8 +166,13 @@ type FuncSort = (SmtSort, SmtSort)
 --   `smt2Lam` and `smtLamArg`, correspondingly).
 type SymM a = State SymEnv a
 
+type SymCoM a = State SymEnvWithCoData a
+
 instance NFData   SymEnv
-instance S.Store SymEnv
+instance S.Store  SymEnv
+
+instance NFData   SymEnvWithCoData
+instance S.Store  SymEnvWithCoData
 
 instance Semigroup SymEnv where
   e1 <> e2 = SymEnv { seSort     = seSort     e1 <> seSort     e2
@@ -163,12 +189,41 @@ instance Monoid SymEnv where
   mempty        = SymEnv emptySEnv emptySEnv emptySEnv emptySEnv [] mempty 0 True
   mappend       = (<>)
 
+instance Semigroup SymEnvWithCoData where
+  e1 <> e2
+    | not (null overlaps) = Misc.errorstar ("Type constructor registered as both data and codata: " ++ showpp overlaps)
+    | otherwise           = SymEnvWithCoData
+                              { baseSymEnv = bEnv
+                              , seCoData   = cdEnv
+                              }
+    where
+      bEnv     = baseSymEnv e1 <> baseSymEnv e2
+      cdEnv    = seCoData e1 <> seCoData e2
+      overlaps = dataCoDataOverlaps (seData bEnv) cdEnv
+
+instance Monoid SymEnvWithCoData where
+  mempty  = SymEnvWithCoData mempty emptySEnv
+  mappend = (<>)
+
+dataCoDataOverlaps :: SEnv DataDecl -> SEnv CoDataDecl -> [Symbol]
+dataCoDataOverlaps dEnv cdEnv =
+  [ s | (s, _) <- toListSEnv cdEnv, memberSEnv s dEnv ]
+
 symEnv :: Config -> SEnv Sort -> SEnv TheorySymbol -> [DataDecl] -> SEnv Sort -> [Sort] -> SymEnv
 symEnv cfg xEnv fEnv ds ls _ = SymEnv xEnv' fEnv dEnv ls [] mempty 0 seStr
   where
     xEnv'   = unionSEnv xEnv wiredInEnv
     dEnv    = fromListSEnv [(symbol d, d) | d <- ds]
     seStr   = not (noStringTheory cfg)
+
+symEnvWithCoData :: Config -> SEnv Sort -> SEnv TheorySymbol -> [DataDecl] -> [CoDataDecl] -> SEnv Sort -> [Sort] -> SymEnvWithCoData
+symEnvWithCoData cfg xEnv fEnv ds cds ls ts
+  | not (null overlaps) = Misc.errorstar ("Type constructor registered as both data and codata: " ++ showpp overlaps)
+  | otherwise           = SymEnvWithCoData base cdEnv
+  where
+    base     = symEnv cfg xEnv fEnv ds ls ts
+    cdEnv    = fromListSEnv [(symbol d, d) | d <- cds]
+    overlaps = dataCoDataOverlaps (seData base) cdEnv
 
 -- | These are "BUILT-in" polymorphic functions which are
 --   UNINTERPRETED but POLYMORPHIC, hence need to go through
@@ -207,6 +262,13 @@ symbolAtName mkSym s =
      pure $ symbolAtSortIndex mkSym fsi
 {-# SCC symbolAtName #-}
 
+symbolAtNameWithCoData :: Symbol -> Sort -> SymCoM Text
+symbolAtNameWithCoData mkSym s =
+  do envW <- get
+     let (fsi, base') = runState (funcSortIndex (ffuncSortWithCoData envW s)) (baseSymEnv envW)
+     put envW { baseSymEnv = base' }
+     pure $ symbolAtSortIndex mkSym fsi
+
 -- See 'seAppls' and 'seApplsCur' in 'SymEnv' for explanation.
 funcSortIndex :: FuncSort -> SymM Int
 funcSortIndex fs =
@@ -231,11 +293,27 @@ ffuncSort env t      = {- tracepp ("ffuncSort " ++ showpp (t1,t2)) -} (tx t1, tx
     args (FFunc a b) = (a, b)
     args _           = (FInt, FInt)
 
+ffuncSortWithCoData :: SymEnvWithCoData -> Sort -> FuncSort
+ffuncSortWithCoData envW t = (tx t1, tx t2)
+  where
+    tx               = applySmtSortWithCoData (seData (baseSymEnv envW)) (seCoData envW)
+    (t1, t2)         = args t
+    args (FFunc a b) = (a, b)
+    args _           = (FInt, FInt)
+
 applySmtSort :: SEnv DataDecl -> Sort -> SmtSort
 applySmtSort = sortSmtSort False
 
+applySmtSortWithCoData :: SEnv DataDecl -> SEnv CoDataDecl -> Sort -> SmtSort
+applySmtSortWithCoData = sortSmtSortWithCoData False
+
 isIntSmtSort :: SEnv DataDecl -> Sort -> Bool
 isIntSmtSort env s = SInt == applySmtSort env s
+
+-- | Codata-aware variant of 'isIntSmtSort'. Returns 'False' for codata sorts
+--   registered in the codata environment rather than letting them fall back to 'SInt'.
+isIntSmtSortWithCoData :: SEnv DataDecl -> SEnv CoDataDecl -> Sort -> Bool
+isIntSmtSortWithCoData env coEnv s = SInt == applySmtSortWithCoData env coEnv s
 
 --------------------------------------------------------------------------------
 -- | 'TheorySymbol' represents the information about each interpreted 'Symbol'
@@ -312,12 +390,18 @@ instance S.Store SmtSort
 --   'smtSort True  msg t' serializes a sort 't' using type variables,
 --   'smtSort False msg t' serializes a sort 't' using 'Int' instead of tyvars.
 sortSmtSort :: Bool -> SEnv DataDecl -> Sort -> SmtSort
-sortSmtSort poly env t = sortSmtSort' poly env m t
+sortSmtSort poly env = sortSmtSortWithCoData poly env emptySEnv
+
+-- | Codata-aware variant of 'sortSmtSort'. Recognizes type constructors
+--   registered in the codata environment as well as inductive datatypes in
+--   the data environment, keeping 'sortSmtSort' unchanged for other LF clients.
+sortSmtSortWithCoData :: Bool -> SEnv DataDecl -> SEnv CoDataDecl -> Sort -> SmtSort
+sortSmtSortWithCoData poly env coEnv t = sortSmtSort' poly env coEnv m t
   where
     m = sortAbs t
 
-sortSmtSort' :: Bool -> SEnv DataDecl -> Int -> Sort -> SmtSort
-sortSmtSort' poly env m t = go . unAbs $ t
+sortSmtSort' :: Bool -> SEnv DataDecl -> SEnv CoDataDecl -> Int -> Sort -> SmtSort
+sortSmtSort' poly env coEnv m t = go . unAbs $ t
   where
     go (FFunc _ _)    = SInt
     go FInt           = SInt
@@ -329,32 +413,35 @@ sortSmtSort' poly env m t = go . unAbs $ t
       | poly, i < m   = SVar i
       | otherwise     = SInt
     go t
-      | (ct:ts) <- unFApp t = fappSmtSort poly m env ct ts
+      | (ct:ts) <- unFApp t = fappSmtSort poly m env coEnv ct ts
       | otherwise = error "Unexpected empty 'unFApp t'"
 
-fappSmtSort :: Bool -> Int -> SEnv DataDecl -> Sort -> [Sort] -> SmtSort
-fappSmtSort poly m env = go
+fappSmtSort :: Bool -> Int -> SEnv DataDecl -> SEnv CoDataDecl -> Sort -> [Sort] -> SmtSort
+fappSmtSort poly m env coEnv = go
   where
     -- See https://github.com/ucsd-progsys/liquid-fixpoint/pull/839 for why
     -- @FAbs m@ is re-added.
     go (FTC c) [a]
-      | setConName == symbol c   = SSet (sortSmtSort' poly env m a)
+      | setConName == symbol c   = SSet (sortSmtSort' poly env coEnv m a)
     go (FTC c) [a]
-      | bagConName == symbol c   = SBag (sortSmtSort' poly env m a)
+      | bagConName == symbol c   = SBag (sortSmtSort' poly env coEnv m a)
     go (FTC c) [FNatNum n]
       | ffldConName == symbol c  = SFFld n
     go (FTC c) [a, b]
-      | arrayConName == symbol c = SArray (sortSmtSort' poly env m a) (sortSmtSort' poly env m b)
+      | arrayConName == symbol c = SArray (sortSmtSort' poly env coEnv m a) (sortSmtSort' poly env coEnv m b)
     go (FTC c) [a, b]
-      | mapConName == symbol c   = SArray (sortSmtSort' poly env m a) (sortSmtSort' poly env m b)
+      | mapConName == symbol c   = SArray (sortSmtSort' poly env coEnv m a) (sortSmtSort' poly env coEnv m b)
     go (FTC bv) [FTC s]
       | bitVecName == symbol bv
       , Just n <- sizeBv s      = SBitVec n
     go s []
       | isString s              = SString
     go (FTC c) ts
+      | Just n <- coTyArgs c coEnv
+      , let i = n - length ts   = SData c ((sortSmtSort' poly env coEnv m <$> ts) ++ pad i)
+    go (FTC c) ts
       | Just n <- tyArgs c env
-      , let i = n - length ts   = SData c ((sortSmtSort' poly env m <$> ts) ++ pad i)
+      , let i = n - length ts   = SData c ((sortSmtSort' poly env coEnv m <$> ts) ++ pad i)
     go _ _                      = SInt
 
     pad i | poly                = []
@@ -362,6 +449,9 @@ fappSmtSort poly m env = go
 
 tyArgs :: (Symbolic x) => x -> SEnv DataDecl -> Maybe Int
 tyArgs x env = ddVars <$> lookupSEnv (symbol x) env
+
+coTyArgs :: (Symbolic x) => x -> SEnv CoDataDecl -> Maybe Int
+coTyArgs x env = cddVars <$> lookupSEnv (symbol x) env
 
 instance PPrint SmtSort where
   pprintTidy _ SInt         = text "Int"

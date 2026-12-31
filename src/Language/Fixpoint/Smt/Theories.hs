@@ -13,8 +13,10 @@ module Language.Fixpoint.Smt.Theories
      (
        -- * Convert theory applications TODO: merge with smt2symbol
        smt2App
+     , smt2AppWithCoData
        -- * Convert theory sorts
      , sortSmtSort
+     , sortSmtSortWithCoData
 
        -- * Convert theory symbols
      , smt2Symbol
@@ -340,7 +342,10 @@ type VarAs = Symbol -> Sort -> SymM Builder
 --------------------------------------------------------------------------------
 smt2App :: VarAs -> Expr -> [Builder] -> SymM (Maybe Builder)
 --------------------------------------------------------------------------------
-smt2App _ ex@(dropECst -> EVar f) [d]
+smt2App = smt2AppWithCoData emptySEnv
+
+smt2AppWithCoData :: SEnv CoDataDecl -> VarAs -> Expr -> [Builder] -> SymM (Maybe Builder)
+smt2AppWithCoData coEnv _ ex@(dropECst -> EVar f) [d]
   | f == arrConstS || f == arrConstB || f == mapDef =
       do env <- get
          pure $ Just $ key (key "as const" (getTarget env ex)) d
@@ -356,13 +361,13 @@ smt2App _ ex@(dropECst -> EVar f) [d]
   where
     getTarget :: SymEnv -> Expr -> Builder
     -- const is a function, but SMT expects only the output sort
-    getTarget env (ECst _ t) = smt2SmtSort $ sortSmtSort True (seData env) (ffuncOut t)
+    getTarget env (ECst _ t) = smt2SmtSort $ sortSmtSortWithCoData True (seData env) coEnv (ffuncOut t)
     getTarget _ e = bShow e
 
-smt2App k ex (builder:builders) =
+smt2AppWithCoData _ k ex (builder:builders) =
   do a <- smt2AppArg k ex
      pure $ (\fb -> key fb (builder <> mconcat [ " " <> d | d <- builders])) <$> a
-smt2App _ _ [] = pure Nothing
+smt2AppWithCoData _ _ _ [] = pure Nothing
 
 smt2AppArg :: VarAs -> Expr -> SymM (Maybe Builder)
 smt2AppArg k (ECst (dropECst -> EVar f) t)

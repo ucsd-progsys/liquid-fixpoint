@@ -11,7 +11,7 @@
 -- | Solve a system of horn-clause constraints ---------------------------------
 --------------------------------------------------------------------------------
 
-module Language.Fixpoint.Solver.Solve (solve) where
+module Language.Fixpoint.Solver.Solve (solve, solveWithCoData) where
 
 import           Control.Monad (forM, when, filterM)
 import           Control.Monad.Reader
@@ -41,7 +41,7 @@ import qualified Data.List           as L
 import Language.Fixpoint.Types (resStatus, FixResult(Unsafe))
 import Language.Fixpoint.Smt.Interface (smtComment)
 import Language.Fixpoint.Solver.Interpreter (instInterpreter)
-import qualified Language.Fixpoint.Solver.PLE as PLE      (instantiate)
+import qualified Language.Fixpoint.Solver.PLE as PLE      (instantiateWithCoData)
 import Data.Maybe (maybeToList)
 
 mytrace :: String -> a -> a
@@ -59,25 +59,32 @@ solve_ :: (NFData a, F.Fixpoint a, F.Loc a)
 --------------------------------------------------------------------------------
 
 --------------------------------------------------------------------------------
-solve
-  :: forall a. (NFData a, F.Fixpoint a, Show a, F.Loc a)
+solve :: forall a. (NFData a, F.Fixpoint a, Show a, F.Loc a)
   => Config -> ElabParam -> S.HashSet F.Symbol -> F.SInfo a -> IO (F.Result (Integer, a))
 --------------------------------------------------------------------------------
 
-solve cfg elabParam scope fi = do
+solve cfg elabParam scope fi = solveWithCoData cfg elabParam scope (F.liftGInfo fi)
+
+solveWithCoData
+  :: forall a. (NFData a, F.Fixpoint a, Show a, F.Loc a)
+  => Config -> ElabParam -> S.HashSet F.Symbol -> F.SInfoWithCoData a -> IO (F.Result (Integer, a))
+solveWithCoData cfg elabParam scope fiW = do
     whenLoud $ donePhase Misc.Loud "Worklist Initialize"
     vb <- getVerbosity
-    (res, stat) <- (if Quiet == vb then id else withProgressFI sI) $ runSolverM cfg sI elabParam act
+    (res, stat) <- (if Quiet == vb then id else withProgressFI sI) $ runSolverMWithCoData cds cfg sI elabParam act
     when (solverStats cfg) $ printStats fi wkl stat
     -- print (numIter stat)
     return res
   where
+    fi  = F.baseGInfo fiW
+    cds = F.codataDecls fiW
+    coEnv = F.fromListSEnv [(F.symbol d, d) | d <- cds]
     act :: SolveM a (F.Result (Integer, a), Stats)
     act = do
       ctx <- getContext
       let sEnv = symbolEnv cfg fi
           s1 = s0{Sol.sMap = M.map (elabQBind ctx "solve" sEnv) (Sol.sMap s0)}
-      solve_ cfg scope fi s1 wkl
+      solve_ cfg coEnv scope fi s1 wkl
     -- solverInfo computes the set of cut and non-cut kvars, then initializes
     -- the solutions of the non-cut KVars (in the sHyp field)
     --
@@ -127,13 +134,14 @@ doInterpret cfg fi subcIds = liftIO $ instInterpreter cfg fi (Just subcIds)
 {-# SCC solve_ #-}
 solve_ :: (NFData a, F.Fixpoint a, F.Loc a)
        => Config
+       -> F.SEnv F.CoDataDecl
        -> S.HashSet F.Symbol
        -> F.SInfo a
        -> Sol.Solution
        -> W.Worklist a
        -> SolveM a (F.Result (Integer, a), Stats)
 --------------------------------------------------------------------------------
-solve_ cfg scope fi s2 wkl = do
+solve_ cfg coEnv scope fi s2 wkl = do
   liftSMT $ smtComment "solve: start"
   (s3, res0) <- sendConcreteBindingsToSMT F.emptyIBindEnv (F.bs fi) $ \bindingsInSmt -> do
     -- let s3   = solveEbinds fi s2
@@ -156,7 +164,7 @@ solve_ cfg scope fi s2 wkl = do
       when (save cfg) $
         liftIO $ S.saveSolution cfg ".pre-ple" res1
       liftSMT $ smtComment "solve: ple"
-      fi2 <- liftSMT $ PLE.instantiate cfg scope fi1 (Just s3) (Just $ map fst bads2)
+      fi2 <- liftSMT $ PLE.instantiateWithCoData coEnv cfg scope fi1 (Just s3) (Just $ map fst bads2)
       -- Check the constraints one last time after PLE
       let badsCs2 = lookupCMap (F.cm fi2) <$> map fst bads2
       liftSMT $ smtComment "solve: pos-ple check"

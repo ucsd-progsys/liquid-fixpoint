@@ -76,6 +76,7 @@ module Language.Fixpoint.Types.Sorts (
   , DataField (..)
   , DataCtor (..)
   , DataDecl (..)
+  , CoDataDecl (..)
   , muSort
 
   -- * Embedding Source types as Sorts
@@ -400,11 +401,26 @@ data DataDecl = DDecl
   , ddCtors :: [DataCtor]         -- ^ Datatype Ctors. Invariant: type variables bound in ctors are greater than ddVars
   } deriving (Eq, Ord, Show, Data, Typeable, Generic, ToJSON, FromJSON)
 
+-- | Independent representation for codata declarations (greatest fixed points).
+--   Kept separate from 'DataDecl' so inductive-only consumers and SMT
+--   @declare-datatypes@ do not treat codata as inductive ADTs.
+data CoDataDecl = CoDDecl
+  { cddTyCon :: !FTycon           -- ^ Name of defined codatatype
+  , cddVars  :: !Int              -- ^ Number of type variables
+  , cddCtors :: [DataCtor]        -- ^ Codatatype Ctors. Invariant: type variables bound in ctors are greater than cddVars
+  } deriving (Eq, Ord, Show, Data, Typeable, Generic, ToJSON, FromJSON)
+
 instance Loc DataDecl where
     srcSpan (DDecl ty _ _) = srcSpan ty
 
+instance Loc CoDataDecl where
+    srcSpan (CoDDecl ty _ _) = srcSpan ty
+
 instance Symbolic DataDecl where
   symbol = symbol . ddTyCon
+
+instance Symbolic CoDataDecl where
+  symbol = symbol . cddTyCon
 
 instance Symbolic DataField where
   symbol = val . dfName
@@ -588,6 +604,13 @@ instance Fixpoint DataDecl where
       body                 = [nest 2 (text "|" <+> toFix ct) | ct <- ctors]
       footer               = text "]"
 
+instance Fixpoint CoDataDecl where
+  toFix (CoDDecl tc n ctors) = vcat ([header] ++ body ++ [footer])
+    where
+      header                 = toFix tc <+> toFix n <+> text "= ["
+      body                   = [nest 2 (text "|" <+> toFix ct) | ct <- ctors]
+      footer               = text "]"
+
 instance PPrint FTycon where
   pprintTidy _ = toFix
 
@@ -598,6 +621,9 @@ instance PPrint DataCtor where
   pprintTidy _ = toFix
 
 instance PPrint DataDecl where
+  pprintTidy _ = toFix
+
+instance PPrint CoDataDecl where
   pprintTidy _ = toFix
 
 -------------------------------------------------------------------------
@@ -674,6 +700,7 @@ instance S.Store Sort
 instance S.Store DataField
 instance S.Store DataCtor
 instance S.Store DataDecl
+instance S.Store CoDataDecl
 instance S.Store Sub
 
 -- | We need the Binary instances for LH's spec serialization
@@ -692,6 +719,7 @@ instance NFData Sort
 instance NFData DataField
 instance NFData DataCtor
 instance NFData DataDecl
+instance NFData CoDataDecl
 instance NFData Sub
 
 -------------------------------------------------------------------------------

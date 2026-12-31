@@ -9,8 +9,10 @@ module Language.Fixpoint.Solver.Monad
 
          -- * Execution
        , runSolverM
+       , runSolverMWithCoData
 
        , getContext
+       , getCoData
 
          -- * SMT Query
        , filterRequired
@@ -64,9 +66,10 @@ import Language.Fixpoint.SortCheck (ElabParam)
 type SolveM ann = StateT (SolverState ann) IO
 
 data SolverState ann = SS
-  { ssCtx     :: !Context         -- ^ SMT Solver Context
-  , ssStats   :: !Stats           -- ^ Solver Statistics
-  , ssElabParam :: !ElabParam      -- ^ Elaboration Parameters
+  { ssCtx       :: !Context         -- ^ SMT Solver Context
+  , ssCoData    :: !(F.SEnv F.CoDataDecl) -- ^ Codata declarations for codata-aware SMT serialization
+  , ssStats     :: !Stats           -- ^ Solver Statistics
+  , ssElabParam :: !ElabParam       -- ^ Elaboration Parameters
   }
 
 stats0    :: F.GInfo c b -> Stats
@@ -77,16 +80,22 @@ stats0 fi = Stats nCs 0 0 0 0
 --------------------------------------------------------------------------------
 runSolverM :: Config -> SolverInfo ann -> ElabParam -> SolveM ann a -> IO a
 --------------------------------------------------------------------------------
-runSolverM cfg sI elabParam act =
+runSolverM = runSolverMWithCoData []
+
+runSolverMWithCoData :: [F.CoDataDecl] -> Config -> SolverInfo ann -> ElabParam -> SolveM ann a -> IO a
+runSolverMWithCoData cds cfg sI elabParam act =
   bracket acquire release $ \ctx -> do
     res <- runStateT act' (s0 ctx)
     return (fst res)
   where
-    s0 ctx   = SS ctx (stats0 fi) elabParam
+    s0 ctx   = SS ctx coEnv (stats0 fi) elabParam
     act'     = assumesAxioms (F.asserts fi) >> act
     release  = cleanupContext
-    acquire  = makeContextWithSEnv cfg file initEnv (F.defns fi)
+    acquire
+      | null cds  = makeContextWithSEnv cfg file initEnv (F.defns fi)
+      | otherwise = baseContext <$> makeContextWithCoDataSEnv cfg file (F.SymEnvWithCoData initEnv coEnv) (F.defns fi)
     initEnv  = symbolEnv cfg fi
+    coEnv    = F.fromListSEnv [(F.symbol d, d) | d <- cds]
     file     = C.srcFile cfg
     -- only linear arithmetic when: linear flag is on or solver /= Z3
     -- lar     = linear cfg || Z3 /= solver cfg
@@ -120,6 +129,9 @@ liftSMT k =
 getContext :: SolveM ann Context
 getContext = ssCtx <$> get
 
+getCoData :: SolveM ann (F.SEnv F.CoDataDecl)
+getCoData = ssCoData <$> get
+
 modifyStats :: (Stats -> Stats) -> SolveM ann ()
 modifyStats f = modify $ \s -> s { ssStats = f (ssStats s) }
 
@@ -145,10 +157,11 @@ sendConcreteBindingsToSMT known be act = do
         , not (F.memberIBindEnv i known)
         ]
   st <- get
+  let coEnv = ssCoData st
   (a, st'') <- liftSMT $
     smtBracket "sendConcreteBindingsToSMT" $ do
       forM_ concretePreds $ \(i, e) ->
-        smtDefineFunc (F.bindSymbol (fromIntegral i)) [] F.boolSort e
+        smtDefineFuncWithCoData coEnv (F.bindSymbol (fromIntegral i)) [] F.boolSort e
       ctx <- get
       let st' = st { ssCtx = ctx }
       (a, st'') <- liftIO $ flip runStateT st' $ act $ F.unionIBindEnv known $ F.fromListIBindEnv $ map fst concretePreds
@@ -175,9 +188,10 @@ filterRequired = error "TBD:filterRequired"
 filterValid :: F.SrcSpan -> F.Expr -> F.Cand a -> SolveM ann [a]
 --------------------------------------------------------------------------------
 filterValid sp p qs = do
+  coEnv <- getCoData
   qs' <- liftSMT $
            smtBracket "filterValidLHS" $
-             filterValid_ sp p qs
+             filterValid_ coEnv sp p qs
   -- stats
   incBrkt
   incChck (length qs)
@@ -185,12 +199,12 @@ filterValid sp p qs = do
   return qs'
 
 {-# SCC filterValid_ #-}
-filterValid_ :: F.SrcSpan -> F.Expr -> F.Cand a -> SmtM [a]
-filterValid_ sp p qs = catMaybes <$> do
-  smtAssertDecl p
+filterValid_ :: F.SEnv F.CoDataDecl -> F.SrcSpan -> F.Expr -> F.Cand a -> SmtM [a]
+filterValid_ coEnv sp p qs = catMaybes <$> do
+  smtAssertDeclWithCoData coEnv p
   forM qs $ \(q, x) ->
     smtBracketAt sp "filterValidRHS" $ do
-      smtAssertDecl (F.PNot q)
+      smtAssertDeclWithCoData coEnv (F.PNot q)
       valid <- smtCheckUnsat
       return $ if valid then Just x else Nothing
 
@@ -201,7 +215,9 @@ smtEnablembqi
 --------------------------------------------------------------------------------
 assumesAxioms :: [F.Triggered F.Expr] -> SolveM ann ()
 --------------------------------------------------------------------------------
-assumesAxioms es = liftSMT $ forM_ es smtAssertAxiom
+assumesAxioms es = do
+  coEnv <- getCoData
+  liftSMT $ forM_ es (smtAssertAxiomWithCoData coEnv)
 
 
 ---------------------------------------------------------------------------

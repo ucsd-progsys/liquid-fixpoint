@@ -22,6 +22,7 @@ module Language.Fixpoint.Smt.Interface (
 
     -- * Commands
       Command  (..)
+    , TypeDeclCmd (..)
 
     -- * Responses
     , Response (..)
@@ -31,23 +32,32 @@ module Language.Fixpoint.Smt.Interface (
 
     -- * Creating and killing SMTLIB2 Process
     , Context (..)
+    , ContextWithCoData (..)
     , makeContext
     , makeContextNoLog
     , makeContextWithSEnv
+    , makeContextWithCoDataSEnv
     , cleanupContext
+    , cleanupContextWithCoData
 
     -- * Execute Queries
     , command
+    , commandWithCoData
     , smtSetMbqi
 
     -- * Query API
     , smtDecl
+    , smtDeclWithCoData
     , smtDecls
+    , smtDeclsWithCoData
     , smtDefineFunc
+    , smtDefineFuncWithCoData
     , smtAssert
     , smtAssertDecl
+    , smtAssertDeclWithCoData
     , smtFuncDecl
     , smtAssertAxiom
+    , smtAssertAxiomWithCoData
     , smtCheckUnsat
     , smtBracket, smtBracketAt
     , smtDistinct
@@ -61,6 +71,8 @@ module Language.Fixpoint.Smt.Interface (
     , checkValids
 
     , funcSortVars
+    , coDataDeclarations
+    , declareTypeCommands
 
     ) where
 
@@ -73,7 +85,7 @@ import           Language.Fixpoint.Types         hiding (allowHO)
 import qualified Language.Fixpoint.Types         as F
 import           Language.Fixpoint.Smt.Types
 import qualified Language.Fixpoint.Smt.Theories as Thy
-import           Language.Fixpoint.Smt.Serialize ()
+import           Language.Fixpoint.Smt.Serialize (runSmt2CmdWithCoData, runSmt2TypeDeclWithCoData)
 import           Control.Applicative      ((<|>))
 import           Control.Monad
 import           Control.Monad.State
@@ -188,14 +200,17 @@ commandRaw ctxLog ctxSolver ctxVerbose cmdBS = do
 {-# SCC command #-}
 command  :: HasCallStack => Command -> SmtM Response
 --------------------------------------------------------------------------------
-command !cmd       = do
+command !cmd       = commandWithCoData emptySEnv cmd
+
+commandWithCoData :: HasCallStack => SEnv CoDataDecl -> Command -> SmtM Response
+commandWithCoData coEnv !cmd = do
   -- whenLoud $ do LTIO.appendFile debugFile (s <> "\n")
   --               LTIO.putStrLn ("CMD-RAW:" <> s <> ":CMD-RAW:DONE")
   ctxLog <- gets ctxLog
   ctxSolver <- gets ctxSolver
   ctxVerbose <- gets ctxVerbose
   cfg <- gets config
-  cmdBS <- liftSym $ runSmt2 (encodeCmdFor cfg cmd)
+  cmdBS <- liftSym $ runSmt2CmdWithCoData coEnv (encodeCmdFor cfg cmd)
   forM_ ctxLog $ \h -> lift $ do
     BS.hPutBuilder h cmdBS
     LBS.hPutStr h "\n"
@@ -287,6 +302,16 @@ makeContextWithSEnv cfg f env defns = do
   ctx      <- makeContext cfg f
   let ctx' = ctx {ctxSymEnv = env, ctxDefines = defns}
   execStateT declare ctx'
+
+makeContextWithCoDataSEnv :: Config -> FilePath -> SymEnvWithCoData -> DefinedFuns -> IO ContextWithCoData
+makeContextWithCoDataSEnv cfg f envW defns = do
+  ctx      <- makeContext cfg f
+  let ctx' = ctx { ctxSymEnv = baseSymEnv envW, ctxDefines = defns }
+  ctx''    <- execStateT (declareWithCoData (seCoData envW)) ctx'
+  pure (ContextWithCoData ctx'' (seCoData envW))
+
+cleanupContextWithCoData :: ContextWithCoData -> IO ()
+cleanupContextWithCoData = cleanupContext . baseContext
 
 makeContextNoLog :: Config -> IO Context
 makeContextNoLog cfg = do
@@ -412,14 +437,20 @@ smtComment :: T.Text -> SmtM ()
 smtComment t = interact' (Comment t)
 
 smtDecls :: [(Symbol, Sort)] -> SmtM ()
-smtDecls = mapM_ $ uncurry smtDecl
+smtDecls = smtDeclsWithCoData emptySEnv
+
+smtDeclsWithCoData :: SEnv CoDataDecl -> [(Symbol, Sort)] -> SmtM ()
+smtDeclsWithCoData coEnv = mapM_ $ uncurry (smtDeclWithCoData coEnv)
 
 smtDecl :: Symbol -> Sort -> SmtM ()
-smtDecl x t = do
+smtDecl = smtDeclWithCoData emptySEnv
+
+smtDeclWithCoData :: SEnv CoDataDecl -> Symbol -> Sort -> SmtM ()
+smtDeclWithCoData coEnv x t = do
   me <- get
   let env = seData (ctxSymEnv me)
-  let ins' = sortSmtSort False env <$> ins
-  let out' = sortSmtSort False env     out
+  let ins' = sortSmtSortWithCoData False env coEnv <$> ins
+  let out' = sortSmtSortWithCoData False env coEnv     out
   interact' (notracepp _msg $ Declare (symbolSafeText x) ins' out')
   where
     (ins, out) = deconSort t
@@ -427,9 +458,6 @@ smtDecl x t = do
 
 smtFuncDecl :: T.Text -> ([SmtSort],  SmtSort) -> SmtM ()
 smtFuncDecl x (ts, t) = interact' (Declare x ts t)
-
-smtDataDecl :: [DataDecl] -> SmtM ()
-smtDataDecl ds = interact' (DeclData ds)
 
 deconSort :: Sort -> ([Sort], Sort)
 deconSort t = case functionSort t of
@@ -442,19 +470,25 @@ smtAssert p = interact' (Assert Nothing p)
 -- the following three functions will emit additional `apply`,
 -- `coerce`, and `lambda` symbols for fresh function sorts as needed
 smtAssertDecl :: HasCallStack => Expr -> SmtM ()
-smtAssertDecl p = interactDecl' (Assert Nothing p)
+smtAssertDecl = smtAssertDeclWithCoData emptySEnv
 
-smtDefineEqn :: Equation -> SmtM ()
-smtDefineEqn Equ {..} = smtDefineFunc eqName eqArgs eqSort eqBody
+smtAssertDeclWithCoData :: HasCallStack => SEnv CoDataDecl -> Expr -> SmtM ()
+smtAssertDeclWithCoData coEnv p = interactDecl' coEnv (Assert Nothing p)
+
+smtDefineEqn :: SEnv CoDataDecl -> Equation -> SmtM ()
+smtDefineEqn coEnv Equ {..} = smtDefineFuncWithCoData coEnv eqName eqArgs eqSort eqBody
 
 smtDefineFunc :: Symbol -> [(Symbol, F.Sort)] -> F.Sort -> Expr -> SmtM ()
-smtDefineFunc name symList rsort e =
+smtDefineFunc = smtDefineFuncWithCoData emptySEnv
+
+smtDefineFuncWithCoData :: SEnv CoDataDecl -> Symbol -> [(Symbol, F.Sort)] -> F.Sort -> Expr -> SmtM ()
+smtDefineFuncWithCoData coEnv name symList rsort e =
   do env <- gets (seData . ctxSymEnv)
-     interactDecl' $
+     interactDecl' coEnv $
         DefineFunc
           name
-          (map (sortSmtSort False env <$>) symList)
-          (sortSmtSort False env rsort)
+          (map (sortSmtSortWithCoData False env coEnv <$>) symList)
+          (sortSmtSortWithCoData False env coEnv rsort)
           e
 
 -----------------------------------------------------------------
@@ -462,7 +496,10 @@ smtDefineFunc name symList rsort e =
 -- | Uses `interactDecl'` so that any `apply`, `coerce` and `lambda` symbols
 --   used by the axiom are declared before it is asserted.
 smtAssertAxiom :: HasCallStack => Triggered Expr -> SmtM ()
-smtAssertAxiom p  = interactDecl' (AssertAx p)
+smtAssertAxiom = smtAssertAxiomWithCoData emptySEnv
+
+smtAssertAxiomWithCoData :: HasCallStack => SEnv CoDataDecl -> Triggered Expr -> SmtM ()
+smtAssertAxiomWithCoData coEnv p = interactDecl' coEnv (AssertAx p)
 
 smtDistinct :: [Expr] -> SmtM ()
 smtDistinct az = interact' (Distinct az)
@@ -506,10 +543,10 @@ interact' cmd  = void $ command cmd
 
 -- | a variant of `interact'` which also emits fresh
 --   `apply`, `coerce`, and `lambda` symbols
-interactDecl' :: HasCallStack => Command -> SmtM ()
-interactDecl' cmd  = do
+interactDecl' :: HasCallStack => SEnv CoDataDecl -> Command -> SmtM ()
+interactDecl' coEnv cmd = do
   cfg <- gets config
-  cmdBS <- liftSym $ runSmt2 (encodeCmdFor cfg cmd)
+  cmdBS <- liftSym $ runSmt2CmdWithCoData coEnv (encodeCmdFor cfg cmd)
   ctx <- get
   let env = ctxSymEnv ctx
   let ats = funcSortVars (ctxLams ctx) env
@@ -526,23 +563,31 @@ makeTimeout cfg
 --------------------------------------------------------------------------------
 declare :: SmtM ()
 --------------------------------------------------------------------------------
-declare = do
+declare = declareWithCoData emptySEnv
+
+declareWithCoData :: SEnv CoDataDecl -> SmtM ()
+declareWithCoData coEnv = do
   me <- get
   let env        = ctxSymEnv me
+  let envW       = SymEnvWithCoData env coEnv
   let xts        = symbolSorts (F.seSort env)
   let tx         = elaborate (ElabParam (ctxElabF me) "declare" env)
   let lts        = F.toListSEnv . F.seLits $ env
-  let dss        = dataDeclarations          env
   let thyXTs     =             [ (x, t) | (x, t) <- xts, symKind env x == Just F.Uninterp ]
   let qryXTs     = fmap tx <$> [ (x, t) | (x, t) <- xts, symKind env x == Nothing ]
   -- let isKind n   = (n ==)  . symKind env . fst
   let MkDefinedFuns defs = ctxDefines me
   let ess        = distinctLiterals  lts
   let axs        = Thy.axiomLiterals (config me) lts
-  forM_ dss              smtDataDecl
-  forM_ thyXTs $ uncurry smtDecl
-  forM_ qryXTs $ uncurry smtDecl
-  forM_ defs             smtDefineEqn
+  let cfg        = config me
+  -- Declare codata sorts before inductive datatypes so inductive datatypes
+  -- can contain fields whose sort mentions a codata type constructor.
+  forM_ (declareTypeCommands envW) $ \td -> do
+    cmdBS <- liftSym $ runSmt2TypeDeclWithCoData coEnv (encodeTypeDeclFor cfg td)
+    void $ commandB cmdBS
+  forM_ thyXTs $ uncurry (smtDeclWithCoData coEnv)
+  forM_ qryXTs $ uncurry (smtDeclWithCoData coEnv)
+  forM_ defs             (smtDefineEqn coEnv)
   forM_ ess              smtDistinct
   forM_ axs              smtAssert
 
@@ -554,6 +599,16 @@ symbolSorts env = [(x, tx t) | (x, t) <- F.toListSEnv env ]
 
 dataDeclarations :: SymEnv -> [[DataDecl]]
 dataDeclarations = orderDeclarations . map snd . F.toListSEnv . F.seData
+
+coDataDeclarations :: SymEnvWithCoData -> [CoDataDecl]
+coDataDeclarations = map snd . F.toListSEnv . F.seCoData
+
+-- | Type declaration commands in emission order: codata sorts are declared
+--   before inductive datatypes so inductive fields may reference codata sorts.
+declareTypeCommands :: SymEnvWithCoData -> [TypeDeclCmd]
+declareTypeCommands envW =
+  [ TDCoDataSort (cddTyCon d) (cddVars d) | d <- coDataDeclarations envW ]
+  ++ [ TDData ds | ds <- dataDeclarations (baseSymEnv envW) ]
 
 -- | See 'F.seApplsCur' for explanation.
 funcSortVars :: Bool -> F.SymEnv -> [(T.Text, ([F.SmtSort], F.SmtSort))]
@@ -617,3 +672,9 @@ encodeCmdFor :: Config -> Command -> Command
 encodeCmdFor cfg
   | solver cfg `elem` [Z3, Z3mem] = encodeCmd
   | otherwise                     = id
+
+-- | Encodes type declaration commands for solvers which lack native sets and bags.
+encodeTypeDeclFor :: Config -> TypeDeclCmd -> TypeDeclCmd
+encodeTypeDeclFor cfg (TDData ds)
+  | solver cfg `elem` [Z3, Z3mem] = TDData (mapDataDeclSorts coerceSetBagToArray <$> ds)
+encodeTypeDeclFor _ td = td

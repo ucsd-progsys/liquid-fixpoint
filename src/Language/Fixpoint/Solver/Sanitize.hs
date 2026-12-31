@@ -9,6 +9,7 @@ module Language.Fixpoint.Solver.Sanitize
 
     -- * Sorts for each Symbol (move elsewhere)
   , symbolEnv
+  , symbolEnvWithCoData
 
     -- * Remove substitutions K[x := e] where `x` is not in dom(K)
   , dropDeadSubsts
@@ -385,6 +386,23 @@ symbolEnv cfg si = F.symEnv cfg sEnv thyEnv ds lits (ts ++ ts')
     ts'          = applySorts ae'
     ae'          = elaborate (ElabParam ef (F.atLoc E.dummySpan "symbolEnv") env0) (F.ae si)
     env0         = F.symEnv cfg sEnv thyEnv ds lits ts
+    thyEnv       = theoryEnv cfg si
+    ds           = F.ddecls si
+    ts           = Misc.setNub (applySorts si ++ [t | (_, t) <- F.toListSEnv sEnv])
+    sEnv         = (F.tsSort <$> thyEnv) `mappend` F.fromListSEnv xts
+    ef           = solverFlags cfg
+    xts          = symbolSorts cfg si ++ alits
+    lits         = F.dLits si `F.unionSEnv'` F.fromListSEnv alits
+    alits        = litsAEnv $ F.ae si
+
+symbolEnvWithCoData :: HasCallStack => Config -> F.SInfoWithCoData a -> F.SymEnvWithCoData
+symbolEnvWithCoData cfg siW = F.symEnvWithCoData cfg sEnv thyEnv ds cds lits (ts ++ ts')
+  where
+    si           = F.baseGInfo siW
+    cds          = F.codataDecls siW
+    ts'          = applySorts ae'
+    ae'          = elaborate (ElabParam ef (F.atLoc E.dummySpan "symbolEnv") (F.baseSymEnv env0)) (F.ae si)
+    env0         = F.symEnvWithCoData cfg sEnv thyEnv ds cds lits ts
     thyEnv       = theoryEnv cfg si
     ds           = F.ddecls si
     ts           = Misc.setNub (applySorts si ++ [t | (_, t) <- F.toListSEnv sEnv])

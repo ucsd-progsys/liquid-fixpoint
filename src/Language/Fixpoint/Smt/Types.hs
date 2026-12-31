@@ -15,6 +15,7 @@ module Language.Fixpoint.Smt.Types (
 
     -- * Commands
       Command  (..)
+    , TypeDeclCmd (..)
 
     -- * Responses
     , Response (..)
@@ -25,10 +26,13 @@ module Language.Fixpoint.Smt.Types (
 
     -- * SMTLIB2 Process Context
     , Context (..)
+    , ContextWithCoData (..)
 
     -- * SMT monad
     , SmtM
+    , SmtCoM
     , liftSym
+    , liftSymCo
     , catchSMT
     , bracketSMT
 
@@ -69,6 +73,17 @@ data Command      = Push
                   | CMany    [Command]
                   | Comment T.Text
                   deriving (Eq, Show)
+
+-- | Type declaration commands emitted before function declarations and
+--   assertions. Kept separate from 'Command' so existing exhaustive matches
+--   on 'Command' remain source-compatible.
+data TypeDeclCmd = TDCoDataSort !FTycon !Int
+                 | TDData ![DataDecl]
+                 deriving (Eq, Show)
+
+instance PPrint TypeDeclCmd where
+  pprintTidy _ (TDCoDataSort tc n) = text "CoDataSort" <+> pprint tc <+> int n
+  pprintTidy _ (TDData d)          = text "Data" <+> pprint d
 
 instance PPrint Command where
   pprintTidy _ = ppCmd
@@ -127,11 +142,30 @@ data Context = Ctx
 --   through for gnerating `apply`s and other function sort symbols.
 type SmtM = StateT Context IO
 
+-- | Codata-aware extension of 'Context'. Keeps the original 'Context' record
+--   and its constructor unchanged for existing LF clients.
+data ContextWithCoData = ContextWithCoData
+  { baseContext :: !Context
+  , ctxCoData   :: !(SEnv CoDataDecl)
+  }
+
+type SmtCoM = StateT ContextWithCoData IO
+
 liftSym :: SymM a -> SmtM a
 liftSym s =
   do ctx <- get
      let (a, env') = runState s (ctxSymEnv ctx)
      put (ctx {ctxSymEnv = env'})
+     pure a
+
+liftSymCo :: SymCoM a -> SmtCoM a
+liftSymCo s =
+  do ctxW <- get
+     let ctx = baseContext ctxW
+         (a, envW') = runState s (SymEnvWithCoData (ctxSymEnv ctx) (ctxCoData ctxW))
+     put ctxW { baseContext = ctx { ctxSymEnv = baseSymEnv envW' }
+              , ctxCoData   = seCoData envW'
+              }
      pure a
 
 catchSMT :: Exception e => SmtM a -> (e -> IO a) -> SmtM a
