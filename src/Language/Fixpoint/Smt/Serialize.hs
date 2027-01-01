@@ -218,9 +218,9 @@ smt2Expr coEnv = go
     go PTrue            = pure "true"
     go PFalse           = pure "false"
     go (PAnd [])        = pure "true"
-    go (PAnd ps)        = smt2many <$> traverse go ps >>= \s -> pure $ parenSeqs ["and", s]
+    go (PAnd ps)        = traverse go ps >>= (pure . parenSeqs ["and"]) . smt2many
     go (POr [])         = pure "false"
-    go (POr ps)         = smt2many <$> traverse go ps >>= \s -> pure $ parenSeqs ["or", s]
+    go (POr ps)         = traverse go ps >>= (pure . parenSeqs ["or"]) . smt2many
     go (PNot p)         = do s <- go p
                              pure $ parenSeqs ["not", s]
     go (PImp p q)       = do s1 <- go p
