@@ -424,7 +424,7 @@ respectively as:
 - `FTC "Tuple"  [FInt, Bool]`         -- in Haskell `(Int, Bool)`
 - `FTC "List" [FTC "List" [FInt]]`    -- in Haskell `[[Int]]`
 
-> There is a comment that says FObj's are uninterpretted types;
+> There is a comment that says FObj's are uninterpreted types;
 > so probably a type the SMT solver doesn't know about?
 > Does that then make FTC types that the SMT solver does
 > know about (bools, ints, lists, sets, etc.)?
@@ -445,7 +445,7 @@ _All_ other types are _currently_ represented as plain
 to make use of SMT support for ADTs ...
 
 To sum up: the `FObj` is there for historical reasons; it has been
-subsumed by `FTC` which is what I recomend you use. However `FObj`
+subsumed by `FTC` which is what I recommend you use. However `FObj`
 is there if you want a simple "unitype" / "any" type for terms
 that are not "interpreted".
 
