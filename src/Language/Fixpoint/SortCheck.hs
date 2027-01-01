@@ -62,6 +62,9 @@ module Language.Fixpoint.SortCheck  (
   , unApplySortedReft
   , unApplyAt
   , toInt
+  , toIntWithCoData
+  , elaborateExprWithCoData
+  , elabSInfoWithCoData
 
   -- * Predicates on Sorts
   , isFirstOrder
@@ -207,10 +210,43 @@ instance Elaborate Expr where
   elaborate p e = elaborateExpr p e Nothing
 
 elaborateExpr :: HasCallStack => ElabParam -> Expr -> Maybe Sort -> Expr
-elaborateExpr ep e t =
-  elabNumeric env . elabApply env . elabExpr ep t $ e
+elaborateExpr = elaborateExprWithCoData emptySEnv
+
+elaborateExprWithCoData :: HasCallStack => SEnv CoDataDecl -> ElabParam -> Expr -> Maybe Sort -> Expr
+elaborateExprWithCoData coEnv ep e t =
+  elabNumeric env . elabApply env . elabExprWithCoData coEnv ep t $ e
     where
       env = epEnv ep
+
+elabSInfoWithCoData :: (Loc a) => SEnv CoDataDecl -> ElabParam -> SInfo a -> SInfo a
+elabSInfoWithCoData coEnv ep si
+  | null (toListSEnv coEnv) = elaborate ep si
+  | otherwise      = si
+      { F.cm      = elabSubC <$> F.cm si
+      , F.bs      = elabBindEnv (F.bs si)
+      , F.asserts = elabTr ep <$> F.asserts si
+      , F.defns   = elabDefns (F.defns si)
+      }
+  where
+    elabSR ep' (RR s (Reft (v, e))) =
+      let e'  = elaborateExprWithCoData coEnv (ep' { epEnv = insertSymEnv v s (epEnv ep') }) e (Just boolSort)
+      in RR s (Reft (v, e'))
+    elabBindEnv = mapBindEnv (\i (x, sr, l) -> (x, elabSR (ep { epMsg = msg' l i x sr }) sr, l))
+      where msg' l i x sr = atLoc l (val (epMsg ep) ++ unwords [" elabBE", show i, show x, show sr])
+    elabSubC c = c { _crhs = elaborateExprWithCoData coEnv (ep { epMsg = atLoc c (val (epMsg ep)) }) (_crhs c) Nothing }
+    elabTr ep' (TR t e) = TR (elabTrigger t) (elaborateExprWithCoData coEnv ep' e Nothing)
+      where
+        elabTrigger (Patterns ps) = Patterns (fmap (\p -> elaborateExprWithCoData coEnv ep'' p Nothing) <$> ps)
+        ep''                      = ep' { epEnv = insertsSymEnv (epEnv ep') (quantBinds e) }
+        quantBinds (PAll   xts _) = xts
+        quantBinds (PExist xts _) = xts
+        quantBinds _              = []
+    elabDefns (MkDefinedFuns eqs) = MkDefinedFuns (elabEqn <$> eqs)
+    elabEqn eq = eq { eqBody = elaborateExprWithCoData coEnv (ep { epEnv = insertsSymEnv (epEnv ep) (eqArgs eq) }) (eqBody eq) (Just t')
+                    , eqArgs = eqArgs eq
+                    , eqSort = t'
+                    }
+      where t' = eqSort eq
 
 skipElabExpr :: ElabParam -> Expr -> Expr
 skipElabExpr ep e = case elabExprE ep Nothing e of
@@ -330,7 +366,10 @@ encodeSetBagApp f t el args = case args of
 -- | 'elabExpr' adds "casts" to decorate polymorphic instantiation sites.
 --------------------------------------------------------------------------------
 elabExpr :: HasCallStack => ElabParam -> Maybe Sort -> Expr -> Expr
-elabExpr ep t e = case elabExprE ep t e of
+elabExpr = elabExprWithCoData emptySEnv
+
+elabExprWithCoData :: HasCallStack => SEnv CoDataDecl -> ElabParam -> Maybe Sort -> Expr -> Expr
+elabExprWithCoData coEnv ep t e = case elabExprEWithCoData coEnv ep t e of
   Left ex  -> die ex
   Right e' -> F.notracepp ("elabExp " ++ showpp e) e'
 
@@ -340,8 +379,11 @@ validateSort f t (Just t') = void (unifys f Nothing [t] [t'])
 validateSort _ _ Nothing   = return ()
 
 elabExprE :: ElabParam -> Maybe Sort -> Expr -> Either Error Expr
-elabExprE (ElabParam ef msg env) t e =
-  case runCM0 (srcSpan msg) (Just ef) $ do
+elabExprE = elabExprEWithCoData emptySEnv
+
+elabExprEWithCoData :: SEnv CoDataDecl -> ElabParam -> Maybe Sort -> Expr -> Either Error Expr
+elabExprEWithCoData coEnv (ElabParam ef msg env) t e =
+  case runCM0WithCoData coEnv (srcSpan msg) (Just ef) $ do
     (!e', eSort) <- elab (env, envLookup) e
     validateSort envLookup eSort t
     finalThetaRef <- asks chTVSubst
@@ -449,6 +491,7 @@ data ChState = ChS { chCount :: IORef Int
                    , chSpan  :: SrcSpan
                    , chElabF :: Cfg.ElabFlags
                    , chTVSubst :: IORef (Maybe TVSubst)
+                   , chCoData :: !(SEnv CoDataDecl)
                    }
 
 type Env      = Symbol -> SESearch Sort
@@ -480,9 +523,12 @@ varCounterRef = unsafePerformIO $ newIORef 42
 -- Each evaluation of the function starts with a different
 -- value of counter.
 runCM0 :: SrcSpan -> Maybe Cfg.ElabFlags -> CheckM a -> Either ChError a
-runCM0 sp mef act = unsafePerformIO $ do
+runCM0 = runCM0WithCoData emptySEnv
+
+runCM0WithCoData :: SEnv CoDataDecl -> SrcSpan -> Maybe Cfg.ElabFlags -> CheckM a -> Either ChError a
+runCM0WithCoData coEnv sp mef act = unsafePerformIO $ do
   ref <- newIORef Nothing
-  try (runReaderT act (ChS varCounterRef sp (fromMaybe (Cfg.ElabFlags False) mef) ref))
+  try (runReaderT act (ChS varCounterRef sp (fromMaybe (Cfg.ElabFlags False) mef) ref coEnv))
 
 fresh :: CheckM Int
 fresh = do
@@ -718,8 +764,10 @@ elab !f (PAtom !r !e1 !e2)
   return (PAtom r e1' e2', boolSort)
 
 elab f@(!env,!_) (PAtom !r !e1 !e2) = do
-  !e1' <- uncurry (toInt env) <$> elab f e1
-  !e2' <- uncurry (toInt env) <$> elab f e2
+  !coEnv <- asks chCoData
+  let !envW = SymEnvWithCoData env coEnv
+  !e1' <- uncurry (toIntWithCoData envW) <$> elab f e1
+  !e2' <- uncurry (toIntWithCoData envW) <$> elab f e2
   return (PAtom r e1' e2', boolSort)
 
 elab !f (PExist !bs !e) = do
@@ -753,8 +801,11 @@ elab !_ (ETAbs _ _) =
 eCstAtom :: ElabEnv -> Expr -> Sort -> CheckM Expr
 eCstAtom f@(sym,g) (ECst (EVar x) _) t
   | Found s <- g x
-  , isUndef s
-  , not (isNum sym t) = (`eCst` t) <$> elabAppAs f t (eVar tyCastName) (eVar x)
+  , isUndef s = do
+      coEnv <- asks chCoData
+      if not (isNum (SymEnvWithCoData sym coEnv) t)
+        then (`eCst` t) <$> elabAppAs f t (eVar tyCastName) (eVar x)
+        else return (eCst (EVar x) t)
 eCstAtom _ e t = return (eCst e t)
 
 isUndef :: Sort -> Bool
@@ -835,15 +886,18 @@ applyAt s t = ECst (EVar applyName) (FFunc s t)
 
 -- TODO: proper toInt
 toInt :: SymEnv -> Expr -> Sort -> Expr
-toInt env e s
+toInt env = toIntWithCoData (liftSymEnv env)
+
+toIntWithCoData :: SymEnvWithCoData -> Expr -> Sort -> Expr
+toIntWithCoData envW e s
   | isSmtInt  = e
   | otherwise = ECst (EApp f (ECst e s)) FInt
   where
-    isSmtInt  = isNum env s
+    isSmtInt  = isNum envW s
     f         = toIntAt s
 
-isNum :: SymEnv -> Sort -> Bool
-isNum env s = case sortSmtSort False (seData env) s of
+isNum :: SymEnvWithCoData -> Sort -> Bool
+isNum envW s = case sortSmtSortWithCoData False (seData (baseSymEnv envW)) (seCoData envW) s of
   SInt    -> True
   SString -> True
   SReal   -> True

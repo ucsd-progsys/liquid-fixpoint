@@ -12,7 +12,12 @@
 --   typeclass. We split it into a separate module as it depends on
 --   Theories (see @smt2App@).
 
-module Language.Fixpoint.Smt.Serialize (smt2SortMono) where
+module Language.Fixpoint.Smt.Serialize
+  ( smt2SortMono
+  , smt2SortMonoWithCoData
+  , runSmt2CmdWithCoData
+  , runSmt2TypeDeclWithCoData
+  ) where
 
 import           Control.Monad.State
 import           Data.ByteString.Builder (Builder, char7, wordHex)
@@ -45,35 +50,28 @@ instance SMTLIB2 (Symbol, Expr) where
        ss <- smt2 e
        pure $ parenSeqs [s, ss]
 
-smt2SortMono, smt2SortPoly :: (PPrint a) => a -> Sort -> SymM Builder
-smt2SortMono = smt2Sort False
-smt2SortPoly = smt2Sort True
+smt2SortMono :: (PPrint a) => a -> Sort -> SymM Builder
+smt2SortMono = smt2Sort False emptySEnv
 
-smt2Sort :: (PPrint a) => Bool -> a -> Sort -> SymM Builder
-smt2Sort poly _ t =
+smt2SortMonoWithCoData :: (PPrint a) => SEnv CoDataDecl -> a -> Sort -> SymM Builder
+smt2SortMonoWithCoData = smt2Sort False
+
+smt2Sort :: (PPrint a) => Bool -> SEnv CoDataDecl -> a -> Sort -> SymM Builder
+smt2Sort poly coEnv _ t =
   do env <- get
-     smt2 (Thy.sortSmtSort poly (seData env) t)
+     smt2 (Thy.sortSmtSortWithCoData poly (seData env) coEnv t)
 
-smt2data :: [DataDecl] -> SymM Builder
-smt2data = smt2data' . map padDataDecl
+smt2data :: SEnv CoDataDecl -> [DataDecl] -> SymM Builder
+smt2data coEnv = smt2data' . map padDataDecl
+  where
+    smt2data' ds =
+      do n <- traverse smt2dataname ds
+         d <- traverse (smt2datactors coEnv) ds
+         pure $ seqs [ parens $ smt2many n , parens $ smt2many d ]
 
-smt2data' :: [DataDecl] -> SymM Builder
-smt2data' ds =
-  do n <- traverse smt2dataname ds
-     d <- traverse smt2datactors ds
-     pure $ seqs [ parens $ smt2many n , parens $ smt2many d ]
-
-
-smt2dataname :: DataDecl -> SymM Builder
-smt2dataname (DDecl tc as _) =
-  do name <- smt2 (symbol tc)
-     n    <- smt2 as
-     pure $ parenSeqs [name, n]
-
-
-smt2datactors :: DataDecl -> SymM Builder
-smt2datactors (DDecl _ as cs) =
-  do ds <- traverse (smt2ctor as) cs
+smt2datactors :: SEnv CoDataDecl -> DataDecl -> SymM Builder
+smt2datactors coEnv (DDecl _ as cs) =
+  do ds <- traverse (smt2ctor coEnv as) cs
      if as > 0
       then do tvars <- traverse smt2TV [0..(as-1)]
               pure $ parenSeqs ["par", parens (smt2many tvars), parens (smt2many ds)]
@@ -81,17 +79,23 @@ smt2datactors (DDecl _ as cs) =
   where
     smt2TV = smt2 . SVar
 
-smt2ctor :: Int -> DataCtor -> SymM Builder
-smt2ctor as (DCtor c fs) =
+smt2ctor :: SEnv CoDataDecl -> Int -> DataCtor -> SymM Builder
+smt2ctor coEnv as (DCtor c fs) =
   do h <- smt2 c
-     t <- traverse (smt2field as) fs
+     t <- traverse (smt2field coEnv as) fs
      pure $ parenSeqs (h : t)
 
-smt2field :: Int -> DataField -> SymM Builder
-smt2field as d@(DField x t) =
+smt2field :: SEnv CoDataDecl -> Int -> DataField -> SymM Builder
+smt2field coEnv as d@(DField x t) =
   do s <- smt2 x
-     ss <- smt2SortPoly d $ mkPoly as t
+     ss <- smt2Sort True coEnv d $ mkPoly as t
      pure $ parenSeqs [s , ss]
+
+smt2dataname :: DataDecl -> SymM Builder
+smt2dataname (DDecl tc as _) =
+  do name <- smt2 (symbol tc)
+     n    <- smt2 as
+     pure $ parenSeqs [name, n]
 
 -- | SMTLIB/Z3 don't like "unused" type variables; they get pruned away and
 --   cause wierd hassles. See tests/pos/adt_poly_dead.fq for an example.
@@ -187,116 +191,133 @@ instance SMTLIB2 Brel where
 
 -- NV TODO: change the way EApp is printed
 instance SMTLIB2 Expr where
-  smt2 (ESym z)         = smt2 z
-  smt2 (ECon c)         = smt2 c
-  smt2 (EVar x)         = smt2 x
-  smt2 e@(EApp _ _)     = smt2App e
-  smt2 (ENeg e)         = do s <- smt2 e
+  smt2 = smt2Expr emptySEnv
+
+smt2Expr :: SEnv CoDataDecl -> Expr -> SymM Builder
+smt2Expr coEnv = go
+  where
+    go (ESym z)         = smt2 z
+    go (ECon c)         = smt2 c
+    go (EVar x)         = smt2 x
+    go e@(EApp _ _)     = smt2App coEnv e
+    go (ENeg e)         = do s <- go e
                              pure $ parenSeqs ["-", s]
-  smt2 (EBin o e1 e2)   = do so <- smt2 o
-                             s1 <- smt2 e1
-                             s2 <- smt2 e2
+    go (EBin o e1 e2)   = do so <- smt2 o
+                             s1 <- go e1
+                             s2 <- go e2
                              pure $ parenSeqs [so, s1, s2]
-  smt2 (ELet x e1 e2)   = do s1 <- smt2 (x, e1)
-                             s2 <- smt2 e2
-                             pure $ parenSeqs ["let", parens s1, s2]
-  smt2 (EIte e1 e2 e3)  = do s1 <- smt2 e1
-                             s2 <- smt2 e2
-                             s3 <- smt2 e3
+    go (ELet x e1 e2)   = do sx <- smt2 x
+                             s1 <- go e1
+                             s2 <- go e2
+                             pure $ parenSeqs ["let", parens (parenSeqs [sx, s1]), s2]
+    go (EIte e1 e2 e3)  = do s1 <- go e1
+                             s2 <- go e2
+                             s3 <- go e3
                              pure $ parenSeqs ["ite", s1, s2, s3]
-  smt2 (ECst e t)       = smt2Cast e t
-  smt2 PTrue            = pure "true"
-  smt2 PFalse           = pure "false"
-  smt2 (PAnd [])        = pure "true"
-  smt2 (PAnd ps)        = do s <- smt2s ps
-                             pure $ parenSeqs ["and", s]
-  smt2 (POr [])         = pure "false"
-  smt2 (POr ps)         = do s <- smt2s ps
-                             pure $ parenSeqs ["or", s]
-  smt2 (PNot p)         = do s <- smt2 p
+    go (ECst e t)       = smt2Cast coEnv e t
+    go PTrue            = pure "true"
+    go PFalse           = pure "false"
+    go (PAnd [])        = pure "true"
+    go (PAnd ps)        = (\s -> parenSeqs ["and", smt2many s]) <$> traverse go ps
+    go (POr [])         = pure "false"
+    go (POr ps)         = (\s -> parenSeqs ["or", smt2many s]) <$> traverse go ps
+    go (PNot p)         = do s <- go p
                              pure $ parenSeqs ["not", s]
-  smt2 (PImp p q)       = do s1 <- smt2 p
-                             s2 <- smt2 q
+    go (PImp p q)       = do s1 <- go p
+                             s2 <- go q
                              pure $ parenSeqs ["=>", s1, s2]
-  smt2 (PIff p q)       = do s1 <- smt2 p
-                             s2 <- smt2 q
+    go (PIff p q)       = do s1 <- go p
+                             s2 <- go q
                              pure $ parenSeqs ["=", s1, s2]
-  smt2 (PExist [] p)    = smt2 p
-  smt2 (PExist xs p)    = do s <- smt2s xs
-                             s1 <- smt2 p
+    go (PExist [] p)    = go p
+    go (PExist xs p)    = do s <- smt2many <$> traverse (smt2Pair coEnv) xs
+                             s1 <- go p
                              pure $ parenSeqs ["exists", parens s, s1]
-  smt2 (PAll   [] p)    = smt2 p
-  smt2 (PAll   xs p)    = do s <- smt2s xs
-                             s1 <- smt2 p
+    go (PAll   [] p)    = go p
+    go (PAll   xs p)    = do s <- smt2many <$> traverse (smt2Pair coEnv) xs
+                             s1 <- go p
                              pure $ parenSeqs ["forall", parens s, s1]
-  smt2 (PAtom r e1 e2)  = mkRel r e1 e2
-  smt2 (ELam b e)       = smt2Lam b e
-  smt2 (ECoerc t1 t2 e) = smt2Coerc t1 t2 e
-  smt2 e                = panic ("smtlib2 Pred  " ++ show e)
+    go (PAtom r e1 e2)  = mkRel coEnv r e1 e2
+    go (ELam b e)       = smt2Lam coEnv b e
+    go (ECoerc t1 t2 e) = smt2Coerc coEnv t1 t2 e
+    go e                = panic ("smtlib2 Pred  " ++ show e)
+
+smt2Pair :: SEnv CoDataDecl -> (Symbol, Sort) -> SymM Builder
+smt2Pair coEnv c@(sym, t) =
+  do s  <- smt2 sym
+     ss <- smt2SortMonoWithCoData coEnv c t
+     pure $ parenSeqs [s, ss]
 
 -- | smt2Cast uses the 'as x T' pattern needed for polymorphic ADT constructors
 --   like Nil, see `tests/pos/adt_list_1.fq`
 
-smt2Cast :: Expr -> Sort -> SymM Builder
-smt2Cast (EVar x) t = smt2Var x t
-smt2Cast e        _ = smt2    e
+smt2Cast :: SEnv CoDataDecl -> Expr -> Sort -> SymM Builder
+smt2Cast coEnv (EVar x) t = smt2Var coEnv x t
+smt2Cast coEnv e        _ = smt2Expr coEnv e
 
-smt2Var :: Symbol -> Sort -> SymM Builder
-smt2Var x t
-  | isLamArgSymbol x = smtLamArg x t
+smt2Var :: SEnv CoDataDecl -> Symbol -> Sort -> SymM Builder
+smt2Var coEnv x t
+  | isLamArgSymbol x = smtLamArg coEnv x t
   | otherwise        = do env <- get
                           case symEnvSort x env of
-                            Just s | isPolyInst s t -> smt2VarAs x t
+                            Just s | isPolyInst s t -> smt2VarAs coEnv x t
                             _                       -> smt2 x
 
-smt2VarAs :: Symbol -> Sort -> SymM Builder
-smt2VarAs x t =
+smt2VarAs :: SEnv CoDataDecl -> Symbol -> Sort -> SymM Builder
+smt2VarAs coEnv x t =
   do s <- smt2 x
-     s1 <- smt2SortMono x t
+     s1 <- smt2SortMonoWithCoData coEnv x t
      pure $ parenSeqs ["as", s, s1]
+
+symbolAtName' :: SEnv CoDataDecl -> Symbol -> Sort -> SymM Text
+symbolAtName' coEnv mkSym s =
+  do env <- get
+     let (t, envW') = runState (symbolAtNameWithCoData mkSym s) (SymEnvWithCoData env coEnv)
+     put (baseSymEnv envW')
+     pure t
 
 -- the next four functions (ones containing a call to `symbolAtName`) can trigger
 -- an expansion of the "nursery" tag table ('seApplsCur' in 'SymEnv') when processing
 -- a fresh function sort
-smtLamArg :: Symbol -> Sort -> SymM Builder
-smtLamArg x t =
-  do s <- symbolAtName x (FFunc t FInt)
+smtLamArg :: SEnv CoDataDecl -> Symbol -> Sort -> SymM Builder
+smtLamArg coEnv x t =
+  do s <- symbolAtName' coEnv x (FFunc t FInt)
      pure $ Builder.fromText s
 
-smt2Lam :: (Symbol, Sort) -> Expr -> SymM Builder
-smt2Lam (x, xT) full@(ECst _ eT) =
-  do x' <- smtLamArg x xT
-     lambda <- symbolAtName lambdaName (FFunc xT eT)
-     f <- smt2 full
+smt2Lam :: SEnv CoDataDecl -> (Symbol, Sort) -> Expr -> SymM Builder
+smt2Lam coEnv (x, xT) full@(ECst _ eT) =
+  do x' <- smtLamArg coEnv x xT
+     lambda <- symbolAtName' coEnv lambdaName (FFunc xT eT)
+     f <- smt2Expr coEnv full
      pure $ parenSeqs [Builder.fromText lambda, x', f]
-smt2Lam _ e
+smt2Lam _ _ e
   = panic ("smtlib2: Cannot serialize unsorted lambda: " ++ showpp e)
 
-smt2App :: Expr -> SymM Builder
-smt2App (EApp (EApp f e1) e2)
+smt2App :: SEnv CoDataDecl -> Expr -> SymM Builder
+smt2App coEnv (EApp (EApp f e1) e2)
   | Just t <- unApplyAt f
-  = do a <- symbolAtName applyName t
-       s <- smt2s [e1, e2]
+  = do a <- symbolAtName' coEnv applyName t
+       s <- smt2many <$> traverse (smt2Expr coEnv) [e1, e2]
        pure $ parenSeqs [Builder.fromText a, s]
-smt2App e = do s0 <- traverse smt2 es
-               s1 <- Thy.smt2App smt2VarAs f s0
-               case s1 of
-                 Just b -> pure b
-                 Nothing -> do s2 <- smt2 f
-                               s3 <- smt2s es
-                               pure $ parenSeqs [s2, s3]
+smt2App coEnv e = do s0 <- traverse (smt2Expr coEnv) es
+                     s1 <- Thy.smt2AppWithCoData coEnv (smt2VarAs coEnv) f s0
+                     case s1 of
+                       Just b -> pure b
+                       Nothing -> do s2 <- smt2Expr coEnv f
+                                     s3 <- smt2many <$> traverse (smt2Expr coEnv) es
+                                     pure $ parenSeqs [s2, s3]
   where
     (f, es) = splitEApp' e
 
-smt2Coerc :: Sort -> Sort -> Expr -> SymM Builder
-smt2Coerc t1 t2 e = do
+smt2Coerc :: SEnv CoDataDecl -> Sort -> Sort -> Expr -> SymM Builder
+smt2Coerc coEnv t1 t2 e = do
   env <- get
-  let s1 = Thy.sortSmtSort False (seData env) t1
-      s2 = Thy.sortSmtSort False (seData env) t2
-  if s1 == s2 then smt2 e
+  let s1 = Thy.sortSmtSortWithCoData False (seData env) coEnv t1
+      s2 = Thy.sortSmtSortWithCoData False (seData env) coEnv t2
+  if s1 == s2 then smt2Expr coEnv e
   else do
-    coerceFn <- symbolAtName coerceName (FFunc t1 t2)
-    s <- smt2 e
+    coerceFn <- symbolAtName' coEnv coerceName (FFunc t1 t2)
+    s <- smt2Expr coEnv e
     pure $ parenSeqs [Builder.fromText coerceFn , s]
 
 splitEApp' :: Expr -> (Expr, [Expr])
@@ -306,71 +327,93 @@ splitEApp'            = go []
   --   go acc (ECst e _) = go acc e
     go acc e          = (e, acc)
 
-mkRel :: Brel -> Expr -> Expr -> SymM Builder
-mkRel Ne  e1 e2 = mkNe e1 e2
-mkRel Une e1 e2 = mkNe e1 e2
-mkRel r   e1 e2 = do s <- smt2 r
-                     s1 <- smt2 e1
-                     s2 <- smt2 e2
-                     pure $ parenSeqs [s, s1, s2]
+mkRel :: SEnv CoDataDecl -> Brel -> Expr -> Expr -> SymM Builder
+mkRel coEnv Ne  e1 e2 = mkNe coEnv e1 e2
+mkRel coEnv Une e1 e2 = mkNe coEnv e1 e2
+mkRel coEnv r   e1 e2 = do s <- smt2 r
+                           s1 <- smt2Expr coEnv e1
+                           s2 <- smt2Expr coEnv e2
+                           pure $ parenSeqs [s, s1, s2]
 
-mkNe :: Expr -> Expr -> SymM Builder
-mkNe e1 e2 = do s1 <- smt2 e1
-                s2 <- smt2 e2
-                pure $ key "not" (parenSeqs ["=", s1, s2])
+mkNe :: SEnv CoDataDecl -> Expr -> Expr -> SymM Builder
+mkNe coEnv e1 e2 = do s1 <- smt2Expr coEnv e1
+                      s2 <- smt2Expr coEnv e2
+                      pure $ key "not" (parenSeqs ["=", s1, s2])
+
+runSmt2TypeDeclWithCoData :: SEnv CoDataDecl -> TypeDeclCmd -> SymM Builder
+runSmt2TypeDeclWithCoData _ (TDCoDataSort tc n) =
+  do s  <- smt2 (symbol tc)
+     sn <- smt2 n
+     pure $ parenSeqs ["declare-sort", s, sn]
+runSmt2TypeDeclWithCoData coEnv (TDData ds) =
+  do s <- smt2data coEnv ds
+     pure $ key "declare-datatypes" s
+
+instance SMTLIB2 TypeDeclCmd where
+  smt2 = runSmt2TypeDeclWithCoData emptySEnv
+
+runSmt2CmdWithCoData :: SEnv CoDataDecl -> Command -> SymM Builder
+runSmt2CmdWithCoData coEnv = go
+  where
+    go (DeclData ds)       = do s <- smt2data coEnv ds
+                                pure $ key "declare-datatypes" s
+    go (Declare x ts t)    = do s <- smt2s ts
+                                s1 <- smt2 t
+                                pure $ parenSeqs ["declare-fun", Builder.fromText x, parens s, s1]
+    go c@(Define t)        = do s <- smt2SortMonoWithCoData coEnv c t
+                                pure $ key "declare-sort" s
+    go (DefineFunc name paramxs rsort e) =
+      do n <- smt2 name
+         bParams <- traverse (\(s, t) -> do s0 <- smt2 s
+                                            s1 <- smt2 t
+                                            pure $ parenSeqs [s0 , s1]) paramxs
+         r <- smt2 rsort
+         e' <- smt2Expr coEnv e
+         pure $ parenSeqs ["define-fun", n, parenSeqs bParams, r, e']
+    go (Assert Nothing p)  = {-# SCC "smt2-assert" #-}
+                              do s <- smt2Expr coEnv p
+                                 pure $ key "assert" s
+    go (Assert (Just i) p) = {-# SCC "smt2-assert" #-}
+                              do s <- smt2Expr coEnv p
+                                 pure $ key "assert" (parens ("!"<+> s <+> ":named p-" <> bShow i))
+    go (Distinct az)
+      | length az < 2      = pure ""
+      | otherwise          = do s <- smt2many <$> traverse (smt2Expr coEnv) az
+                                pure $ key "assert" $ key "distinct" s
+    go (AssertAx t)        = do s <- smt2Tr coEnv t
+                                pure $ key "assert" s
+    go Push                = pure "(push 1)"
+    go Pop                 = pure "(pop 1)"
+    go CheckSat            = pure "(check-sat)"
+    go (GetValue xs)       = do s <- smt2s xs
+                                pure $ key "key-value" (parens s)
+    go (CMany cmds)        = smt2many <$> traverse go cmds
+    go Exit                = pure "(exit)"
+    go SetMbqi             = pure "(set-option :smt.mbqi true)"
+    go (Comment t)         = pure $ fromText ("; " <> t <> "\n")
+
 instance SMTLIB2 Command where
-  smt2     (DeclData ds)       = do s <- smt2data ds
-                                    pure $ key "declare-datatypes" s
-  smt2     (Declare x ts t)    = do s <- smt2s ts
-                                    s1 <- smt2 t
-                                    pure $ parenSeqs ["declare-fun", Builder.fromText x, parens s, s1]
-  smt2     c@(Define t)        = do s <- smt2SortMono c t
-                                    pure $ key "declare-sort" s
-  smt2     (DefineFunc name paramxs rsort e) =
-    do n <- smt2 name
-       bParams <- traverse (\(s, t) -> do s0 <- smt2 s
-                                          s1 <- smt2 t
-                                          pure $ parenSeqs [s0 , s1]) paramxs
-       r <- smt2 rsort
-       e' <- smt2 e
-       pure $ parenSeqs ["define-fun", n, parenSeqs bParams, r, e']
+  smt2 = runSmt2CmdWithCoData emptySEnv
 
-  smt2     (Assert Nothing p)  = {-# SCC "smt2-assert" #-}
-                                  do s <- smt2 p
-                                     pure $ key "assert" s
-  smt2     (Assert (Just i) p) = {-# SCC "smt2-assert" #-}
-                                  do s <- smt2 p
-                                     pure $ key "assert" (parens ("!"<+> s <+> ":named p-" <> bShow i))
-  smt2     (Distinct az)
-    | length az < 2            = pure ""
-    | otherwise                = do s <- smt2s az
-                                    pure $ key "assert" $ key "distinct" s
-  smt2     (AssertAx t)        = do s <- smt2 t
-                                    pure $ key "assert" s
-  smt2     Push                = pure "(push 1)"
-  smt2     Pop                 = pure "(pop 1)"
-  smt2     CheckSat            = pure "(check-sat)"
-  smt2     (GetValue xs)       = do s <- smt2s xs
-                                    pure $ key "key-value" (parens s)
-  smt2     (CMany cmds)        = smt2s cmds
-  smt2     Exit                = pure "(exit)"
-  smt2     SetMbqi             = pure "(set-option :smt.mbqi true)"
-  smt2     (Comment t)         = pure $ fromText ("; " <> t <> "\n")
+smt2Tr :: SEnv CoDataDecl -> Triggered Expr -> SymM Builder
+smt2Tr coEnv = go
+  where
+    go (TR (Patterns []) e)   = smt2Expr coEnv e
+    go (TR _ (PExist [] p))   = smt2Expr coEnv p
+    go t@(TR _ (PExist xs p)) = smtTr coEnv "exists" xs p t
+    go (TR _ (PAll   [] p))   = smt2Expr coEnv p
+    go t@(TR _ (PAll   xs p)) = smtTr coEnv "forall" xs p t
+    go (TR _ e)               = smt2Expr coEnv e
 
 instance SMTLIB2 (Triggered Expr) where
-  smt2 (TR (Patterns []) e)   = smt2 e
-  smt2 (TR _ (PExist [] p))   = smt2 p
-  smt2 t@(TR _ (PExist xs p)) = smtTr "exists" xs p t
-  smt2 (TR _ (PAll   [] p))   = smt2 p
-  smt2 t@(TR _ (PAll   xs p)) = smtTr "forall" xs p t
-  smt2 (TR _ e)               = smt2 e
+  smt2 = smt2Tr emptySEnv
 
 {-# INLINE smtTr #-}
-smtTr :: Builder -> [(Symbol, Sort)] -> Expr -> Triggered Expr -> SymM Builder
-smtTr q xs p t =
-  do s <- smt2s xs
-     s1 <- smt2 p
-     s2 <- traverse smt2s (triggerPatterns t)
+smtTr :: SEnv CoDataDecl -> Builder -> [(Symbol, Sort)] -> Expr -> Triggered Expr -> SymM Builder
+smtTr coEnv q xs p t =
+  do s <- smt2many <$> traverse (smt2Pair coEnv) xs
+     s1 <- smt2Expr coEnv p
+     s2 <- traverse (fmap smt2many . traverse (smt2Expr coEnv)) (triggerPatterns t)
      pure $ key q (parens s <+> key "!" (seqs (s1 : [":pattern" <> parens pat | pat <- s2])))
 
 {-# INLINE smt2s #-}

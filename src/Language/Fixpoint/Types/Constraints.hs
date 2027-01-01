@@ -21,14 +21,20 @@ module Language.Fixpoint.Types.Constraints (
 
    -- * Top-level Queries
     FInfo, SInfo, GInfo (..), FInfoWithOpts(..)
+  , GInfoWithCoData (..), FInfoWithCoData, SInfoWithCoData, liftGInfo
   , convertFormat
   , sinfoToFInfo
 
    -- * Serializing
   , toFixpoint
+  , toFixpointWithCoData
   , writeFInfo
   , saveQuery
+  , saveQueryWithCoData
   , saveBinaryQuery
+  , saveBinaryQueryWithCoData
+  , saveTextQuery
+  , saveTextQueryWithCoData
   , saveSInfo
 
    -- * Constructing Queries
@@ -481,6 +487,7 @@ instance (S.Store a) => S.Store (SubC a)
 instance (S.Store a) => S.Store (WfC a)
 instance (S.Store a) => S.Store (SimpC a)
 instance (S.Store (c a), S.Store a) => S.Store (GInfo c a)
+instance (S.Store (c a), S.Store a) => S.Store (GInfoWithCoData c a)
 
 instance NFData QualPattern
 instance NFData QualParam
@@ -836,6 +843,32 @@ data GInfo c a = FI
   }
   deriving (Eq, Show, Functor, Generic)
 
+-- | Codata-aware extension of 'GInfo'. Keeps the original 'GInfo' / 'FI'
+--   type and its 'S.Store' representation completely unchanged for existing LF clients.
+data GInfoWithCoData c a = GInfoWithCoData
+  { baseGInfo   :: !(GInfo c a)
+  , codataDecls :: ![CoDataDecl]
+  }
+  deriving (Eq, Show, Functor, Generic)
+
+type FInfoWithCoData a = GInfoWithCoData SubC a
+type SInfoWithCoData a = GInfoWithCoData SimpC a
+
+liftGInfo :: GInfo c a -> GInfoWithCoData c a
+liftGInfo info = GInfoWithCoData info mempty
+
+instance Semigroup (GInfoWithCoData c a) where
+  i1 <> i2 = GInfoWithCoData
+               { baseGInfo   = baseGInfo i1   <> baseGInfo i2
+               , codataDecls = codataDecls i1 <> codataDecls i2
+               }
+
+instance Monoid (GInfoWithCoData c a) where
+  mempty  = GInfoWithCoData mempty mempty
+  mappend = (<>)
+
+instance (NFData (c a), NFData a) => NFData (GInfoWithCoData c a)
+
 instance Semigroup HOInfo where
   i1 <> i2 = HOI { hoBinds = hoBinds i1 || hoBinds i2
                  , hoQuals = hoQuals i1 || hoQuals i2
@@ -921,6 +954,44 @@ toFixpoint cfg x' =    cfgDoc   cfg
     binfoDoc
       | mdata     = vcat     . map metaDoc . M.toList . bindInfo
       | otherwise = \_ -> text "\n"
+
+-- | Render a 'GInfoWithCoData' query in text @.fq@ format, emitting @codata@
+--   declarations before @data@ declarations. When 'codataDecls' is empty this
+--   matches 'toFixpoint' verbatim.
+toFixpointWithCoData :: (Fixpoint a, Fixpoint (c a)) => C.Config -> GInfoWithCoData c a -> Doc
+toFixpointWithCoData cfg fiW
+  | null (codataDecls fiW) = toFixpoint cfg (baseGInfo fiW)
+  | otherwise              = cfgDoc cfg $++$ coDeclsDoc $++$ toFixpointBody
+  where
+    x'             = baseGInfo fiW
+    cfgDoc c       = text ("// " ++ show c)
+    coDeclsDoc     = vcat . map ((text "codata" <+>) . toFix) . L.sort . codataDecls $ fiW
+    toFixpointBody = declsDoc x'
+                 $++$ aeDoc x'
+                 $++$ lrwsDoc x'
+                 $++$ qualsDoc x'
+                 $++$ kutsDoc x'
+                 $++$ gConDoc x'
+                 $++$ dConDoc x'
+                 $++$ toFix (bs x')
+                 $++$ csDoc x'
+                 $++$ wsDoc x'
+                 $++$ binfoDoc x'
+                 $++$ text "\n"
+    gConDoc        = sEnvDoc "constant" . gLits
+    dConDoc        = sEnvDoc "distinct" . dLits
+    csDoc          = vcat . map (toFix . snd) . hashMapToAscList . cm
+    wsDoc          = vcat . map toFix . L.sortOn wkvar . M.elems . ws
+    kutsDoc        = toFix . kuts
+    declsDoc       = vcat . map ((text "data" <+>) . toFix) . L.sort . ddecls
+    qualsDoc       = vcat . map toFix . L.sort . quals
+    aeDoc          = toFix . ae
+    lrwsDoc        = toFix . lrws
+    metaDoc (i,d)  = toFixMeta (text "bind" <+> toFix i) (toFix d)
+    mdata          = C.metadata cfg
+    binfoDoc
+      | mdata      = vcat . map metaDoc . M.toList . bindInfo
+      | otherwise  = \_ -> text "\n"
 
 infixl 9 $++$
 ($++$) :: Doc -> Doc -> Doc
@@ -1010,6 +1081,25 @@ saveTextQuery cfg fi = do
   putStrLn $ "Saving Text Query: "   ++ fq ++ "\n"
   ensurePath fq
   T.writeFile fq $ T.pack $ render (toFixpoint cfg fi)
+
+saveQueryWithCoData :: (Fixpoint a) => C.Config -> FInfoWithCoData a -> IO ()
+saveQueryWithCoData cfg fiW = when (C.save cfg) $ do
+  saveBinaryQueryWithCoData cfg (void fiW)
+  saveTextQueryWithCoData cfg fiW
+
+saveBinaryQueryWithCoData :: C.Config -> FInfoWithCoData () -> IO ()
+saveBinaryQueryWithCoData cfg fiW = do
+  let bfq = C.queryFile Files.BinFq cfg
+  putStrLn $ "Saving Binary Query: " ++ bfq ++ "\n"
+  ensurePath bfq
+  B.writeFile bfq (S.encode fiW)
+
+saveTextQueryWithCoData :: Fixpoint a => C.Config -> FInfoWithCoData a -> IO ()
+saveTextQueryWithCoData cfg fiW = do
+  let fq = C.queryFile Files.Fq cfg
+  putStrLn $ "Saving Text Query: " ++ fq ++ "\n"
+  ensurePath fq
+  T.writeFile fq $ T.pack $ render (toFixpointWithCoData cfg fiW)
 
 -- | Used for debugging to inspect intermediate 'SInfo' files.
 --

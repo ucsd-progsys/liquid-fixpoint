@@ -20,6 +20,7 @@
 
 module Language.Fixpoint.Solver.PLE
   ( instantiate
+  , instantiateWithCoData
 
   -- The following exports are for property testing.
   , FuelCount(..)
@@ -82,7 +83,10 @@ mytracepp = notracepp
 -- 'strengthenBindsFor'.
 {-# SCC instantiate #-}
 instantiate :: (Loc a) => Config -> S.HashSet Symbol -> SInfo a -> Maybe Solution -> Maybe [SubcId] -> SmtM (SInfo a)
-instantiate cfg scope fi' mSol subcIds = do
+instantiate = instantiateWithCoData emptySEnv
+
+instantiateWithCoData :: (Loc a) => SEnv CoDataDecl -> Config -> S.HashSet Symbol -> SInfo a -> Maybe Solution -> Maybe [SubcId] -> SmtM (SInfo a)
+instantiateWithCoData coEnv cfg scope fi' mSol subcIds = do
     let cs = M.filterWithKey
                (\i c -> isPleCstr aEnv i c && maybe True (i `L.elem`) subcIds)
                (cm info)
@@ -90,7 +94,7 @@ instantiate cfg scope fi' mSol subcIds = do
     res   <- withRESTSolver $ \solver -> do
                ctx <- get
                (res, ctx') <- liftIO $ withProgressM (`runStateT` ctx) (1 + M.size cs) $ do
-                 env <- instEnv cfg scope info mSol cs solver
+                 env <- instEnv coEnv cfg scope info mSol cs solver
                  pleTrie t env                                              -- 2. TRAVERSE Trie to compute InstRes
                put ctx'
                return res
@@ -139,14 +143,15 @@ savePLEEqualities cfg info sEnv res = when (save cfg) $ do
 -- | Step 1a: @instEnv@ sets up the incremental-PLE environment
 instEnv
   :: Loc a
-  => Config
+  => SEnv CoDataDecl
+  -> Config
   -> S.HashSet Symbol
   -> SInfo a
   -> Maybe Solution
   -> CMap (SimpC a)
   -> Maybe SolverHandle
   -> SmtM (InstEnv a)
-instEnv cfg scope info s cs restSolver = do
+instEnv coEnv cfg scope info s cs restSolver = do
     ctx <- get
     refRESTCache <- liftIO $ newIORef mempty
     refRESTSatCache <- liftIO $ newIORef mempty
@@ -170,6 +175,7 @@ instEnv cfg scope info s cs restSolver = do
                  ExploreWhenNeeded
         s0 = EvalEnv
               { evEnv = SMT.ctxSymEnv ctx
+              , evCoData = coEnv
               , evElabF = ef
               , evKCtx = ctx
               , evExScope = []
@@ -329,8 +335,9 @@ withAssms env ctx delta cidMb mCTrie act = do
 
   SMT.smtBracket "PLE.withAssms" $ do
     -- See Note [Existential quantification when unfolding]
-    SMT.smtDecls $ elabBindings (ieEvEnv env) bs
-    forM_ (S.toList assms) SMT.smtAssertDecl
+    let coEnv = evCoData (ieEvEnv env)
+    SMT.smtDeclsWithCoData coEnv $ elabBindings (ieEvEnv env) bs
+    forM_ (S.toList assms) (SMT.smtAssertDeclWithCoData coEnv)
     act $ ictx' { icAssms = mempty }
 
   where
@@ -393,7 +400,8 @@ evalCandsLoop cfg ictx0 γ = go ictx0 0
       inconsistentEnv <- testForInconsistentEnvironment
       if inconsistentEnv
         then return ictx
-        else do liftSMT $ SMT.smtAssertDecl $ pAndNoDedup $ S.toList $ icAssms ictx
+        else do coEnv <- gets evCoData
+                liftSMT $ SMT.smtAssertDeclWithCoData coEnv $ pAndNoDedup $ S.toList $ icAssms ictx
                 let ictx' = ictx { icAssms = mempty }
                     (scopes, candSets) = unzip $ M.toList $ icCands ictx
                     cands = map S.toList candSets
@@ -650,6 +658,7 @@ type EvEqualities = S.HashSet (Expr, Expr)
 --------------------------------------------------------------------------------
 data EvalEnv = EvalEnv
   { evEnv      :: !SymEnv
+  , evCoData   :: !(SEnv CoDataDecl)
   , evElabF    :: ElabFlags
   , evKCtx     :: SMT.Context
     -- | The current scope of existential variables.

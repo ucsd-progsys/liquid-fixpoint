@@ -113,6 +113,8 @@ module Language.Fixpoint.Parse (
   , dataFieldP
   , dataCtorP
   , dataDeclP
+  , coDataDeclP
+  , fInfoWithCoDataOptP
   , fTyConP
   , mkFTycon
   , intP
@@ -469,6 +471,7 @@ reservedNames = S.fromList
   , "false"
   , "mod"
   , "data"
+  , "codata"
   , "Bexp"
   -- , "True"
   -- , "Int"
@@ -1218,6 +1221,10 @@ dataDeclP :: Parser DataDecl
 dataDeclP  = DDecl <$> fTyConP <*> intP <* reservedOp "="
                    <*> brackets (many (reservedOp "|" *> dataCtorP))
 
+coDataDeclP :: Parser CoDataDecl
+coDataDeclP = CoDDecl <$> fTyConP <*> intP <* reservedOp "="
+                      <*> brackets (many (reservedOp "|" *> dataCtorP))
+
 --------------------------------------------------------------------------------
 -- | Parsing Qualifiers --------------------------------------------------------
 --------------------------------------------------------------------------------
@@ -1324,6 +1331,7 @@ data Def a
   | Mat !Rewrite
   | Expand ![(Int,Bool)]
   | Adt  !DataDecl
+  | CoAdt !CoDataDecl
   | AutoRW !Int !AutoRewrite
   | RWMap ![(Int,Int)]
   deriving (Show, Generic)
@@ -1333,6 +1341,11 @@ data Def a
 fInfoOptP :: Parser (FInfoWithOpts ())
 fInfoOptP = do ps <- many defP
                return $ FIO (defsFInfo ps) [s | Opt s <- ps]
+
+fInfoWithCoDataOptP :: Parser (FInfoWithCoData (), [String])
+fInfoWithCoDataOptP = do
+  ps <- many defP
+  return (defsFInfoWithCoData ps, [s | Opt s <- ps])
 
 fInfoP :: Parser (FInfo ())
 fInfoP = defsFInfo <$> {- SCC "many-defP" -} many defP
@@ -1354,6 +1367,7 @@ defP =  Srt   <$> (reserved "sort"         >> colon >> sortP)
     <|> Mat    <$> (reserved "match"       >> matchP)
     <|> Expand <$> (reserved "expand"      >> pairsP intP boolP)
     <|> Adt    <$> (reserved "data"        >> dataDeclP)
+    <|> CoAdt  <$> (reserved "codata"      >> coDataDeclP)
     <|> AutoRW <$> (reserved "autorewrite" >> intP) <*> autoRewriteP
     <|> RWMap  <$> (reserved "rewrite"     >> pairsP intP intP)
 
@@ -1451,6 +1465,9 @@ defsFInfo defs = {- SCC "defsFI" -} Types.FI cm ws bs lts dts kts qs binfo adts 
     lrws       = LocalRewritesMap $ M.fromList [ (bid, LocalRewrites $ M.fromList rws) | LDef (bid, rws) <- defs ]
     adts       =                    [d                  | Adt d       <- defs]
     -- msg    = show $ "#Lits = " ++ (show $ length consts)
+
+defsFInfoWithCoData :: [Def a] -> FInfoWithCoData a
+defsFInfoWithCoData defs = GInfoWithCoData (defsFInfo defs) [d | CoAdt d <- defs]
 
 ---------------------------------------------------------------------
 -- | Interacting with Fixpoint --------------------------------------
