@@ -1,0 +1,35 @@
+fixpoint "--rewrite"
+fixpoint "--eliminate=all"
+
+// Tests that PLE can use an unfolding that needs an existential variable.
+//
+// Eliminating $k gives it the solution (exists z. v = f z), with z > 0 from
+// the environment. PLE hoists z out of the existential into a binding in the
+// environment of the last constraint, and unfolds f z to 5 there.
+//
+// The last constraint is safe only if the unfolding is available:
+// a = f z = 5. (neg: the goal a = 6 does not follow.)
+
+constant f : (func(0, [int; int]))
+define f(x : int) : int = { if (x > 0) then 5 else 6 }
+
+expand [2 : True]
+
+bind 0 z : {v : int | v > 0}
+bind 1 a : {v : int | $k[v := v]}
+
+wf:
+  env []
+  reft {v : int | $k}
+
+constraint:
+  env [0]
+  lhs {v : int | v = f z}
+  rhs {v : int | $k}
+  id 1 tag []
+
+constraint:
+  env [1]
+  lhs {v : int | true}
+  rhs {v : int | a = 5}
+  id 2 tag []
